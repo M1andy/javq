@@ -11,7 +11,7 @@ body:
     attributes:
       label: 程序版本、操作系统和架构
       description: 请注明 javq 版本或提交号。涉及处理任务时请附 jasna 版本和显卡型号。
-      placeholder: javq 0.3.0，Windows 11 x86_64
+      placeholder: javq 0.1.0，Windows 11 x86_64
     validations:
       required: true
   - type: textarea
