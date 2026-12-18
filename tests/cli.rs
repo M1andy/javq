@@ -139,6 +139,38 @@ fn test_scan_legacy_jellyfin_resume_and_cli() {
 }
 
 #[test]
+fn worker_and_dry_run_follow_edited_queue() {
+    let f = Fixture::new("ok");
+    f.run(&["scan"]);
+    let output = f.0.path().join("videos").join("自定义 02.mp4");
+    let path = output.to_str().unwrap();
+    f.db()
+        .execute(
+            "UPDATE jobs SET queue_order=3-id,
+         out_path=CASE WHEN id=2 THEN ?1 END,
+         custom_output_key=CASE WHEN id=2 THEN ?2 END",
+            [path, &path.to_lowercase()],
+        )
+        .unwrap();
+    f.file("片名 02/片名 02-UC_restored.mp4");
+    let list = f.run(&["list", "--status", "pending", "--limit", "1"]);
+    assert!(list.contains("片名 02-UC.mp4"));
+    let preview = f.run(&["run", "--dry-run"]);
+    assert!(preview.contains("首个任务 #2") && preview.contains(path));
+    let run = f.run(&["run", "--max", "1"]);
+    assert!(run.contains("开始 #2") && run.contains(path));
+    assert_eq!(f.job(1).0, "pending");
+    assert_eq!(f.job(2), ("done".into(), 1, path.to_owned()));
+    fs::write(&output, "existing").unwrap();
+    f.run(&["scan"]);
+    let count: i64 = f
+        .db()
+        .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
 fn test_worker_retry_limit_output_and_pack() {
     let f = Fixture::new("fail");
     f.run(&["run", "--fail-fast"]);

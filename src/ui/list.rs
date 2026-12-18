@@ -53,10 +53,15 @@ pub fn list(db: &Connection, status: Option<String>, limit: i64) -> Result<()> {
     } else {
         106
     };
-    let mut stmt = db.prepare(
+    let order = if status.as_deref() == Some("pending") {
+        db::PENDING_ORDER
+    } else {
+        "id"
+    };
+    let mut stmt = db.prepare(&format!(
         "SELECT id,status,progress,attempts,COALESCE(src_size,0),src_path FROM jobs
-         WHERE (?1 IS NULL OR status=?1) ORDER BY id LIMIT ?2",
-    )?;
+         WHERE (?1 IS NULL OR status=?1) ORDER BY {order} LIMIT ?2",
+    ))?;
     let mut rows = stmt.query(params![status, limit])?;
     let mut count = 0;
     while let Some(r) = rows.next()? {

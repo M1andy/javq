@@ -3,9 +3,12 @@ use std::process;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::data::{Row, Status};
 use crate::platform;
+
+pub const PENDING_ORDER: &str = "COALESCE(queue_order,id),id";
 
 pub fn now() -> f64 {
     SystemTime::now()
@@ -29,6 +32,8 @@ fn migrate(db: &mut Connection) -> Result<()> {
         ("stage", "TEXT"),
         ("stage_pct", "REAL"),
         ("stage_timings", "TEXT"),
+        ("queue_order", "INTEGER"),
+        ("custom_output_key", "TEXT"),
     ] {
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name=?)",
@@ -39,6 +44,12 @@ fn migrate(db: &mut Connection) -> Result<()> {
             tx.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {name} {kind}"))?;
         }
     }
+    // These indexes depend on columns that were missing in older queues.
+    tx.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_order ON jobs(status,{PENDING_ORDER});
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_outputs ON jobs(custom_output_key)
+         WHERE custom_output_key IS NOT NULL;"
+    ))?;
     tx.commit()?;
     Ok(())
 }
@@ -189,13 +200,16 @@ pub struct Job {
     pub id: i64,
     pub src: PathBuf,
     pub out: Option<PathBuf>,
+    pub custom_output: bool,
     pub attempts: u32,
 }
 
 pub fn next(db: &Connection) -> rusqlite::Result<Option<Job>> {
     db.query_row(
-        "SELECT id,src_path,NULLIF(out_path,''),attempts
-         FROM jobs WHERE status='pending' ORDER BY id LIMIT 1",
+        &format!(
+            "SELECT id,src_path,NULLIF(out_path,''),attempts,custom_output_key IS NOT NULL
+         FROM jobs WHERE status='pending' ORDER BY {PENDING_ORDER} LIMIT 1"
+        ),
         [],
         |r| {
             Ok(Job {
@@ -203,6 +217,7 @@ pub fn next(db: &Connection) -> rusqlite::Result<Option<Job>> {
                 src: r.get::<_, String>(1)?.into(),
                 out: r.get::<_, Option<String>>(2)?.map(PathBuf::from),
                 attempts: r.get(3)?,
+                custom_output: r.get(4)?,
             })
         },
     )
@@ -288,14 +303,13 @@ pub fn skip(db: &Connection, id: i64, interactive: bool) -> rusqlite::Result<usi
     )
 }
 
-pub fn change(
-    db: &mut Connection,
-    selected: &crate::data::Row,
-    expected: crate::data::Status,
+fn edit<'a>(
+    db: &'a mut Connection,
+    selected: &Row,
+    expected: Status,
     running: bool,
     stale: f64,
-) -> Result<()> {
-    use crate::data::Status;
+) -> Result<Transaction<'a>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let holder = owner(&tx, stale)?;
     ensure!(holder == running.then(process::id), "执行权已变化，已刷新");
@@ -306,9 +320,29 @@ pub fn change(
     if running {
         ensure!(get(&tx, "stop_flag")?.is_empty(), "正在停止");
     }
+    let current = Row::load(&tx, selected.id)?;
+    ensure!(
+        current.same_attempt(selected)
+            && current.queue_order == selected.queue_order
+            && tx.query_row(
+                "SELECT status=? FROM jobs WHERE id=?",
+                params![expected.key(), selected.id],
+                |r| r.get::<_, bool>(0)
+            )?,
+        "任务状态已变化，已刷新"
+    );
+    Ok(tx)
+}
+
+pub fn change(
+    db: &mut Connection,
+    selected: &Row,
+    expected: Status,
+    running: bool,
+    stale: f64,
+) -> Result<()> {
+    let tx = edit(db, selected, expected, running, stale)?;
     let id = selected.id;
-    let current = crate::data::Row::load(&tx, id)?;
-    ensure!(current.same_attempt(selected), "任务状态已变化，已刷新");
     let n = match expected {
         Status::Pending => skip(&tx, id, true)?,
         Status::Failed | Status::Skipped => reset(&tx, Some(id), Some(expected.key()))?,
@@ -319,17 +353,131 @@ pub fn change(
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+pub struct OutputPath(String);
+
+// Run outside the dashboard event loop. Even a metadata check on an
+// unavailable network drive can take longer than the worker heartbeat.
+pub fn check_output(path: &str) -> Result<OutputPath> {
+    ensure!(
+        !path.ends_with(['/', '\\', ' ', '.']),
+        "输出路径须以文件名结尾"
+    );
+    let path = PathBuf::from(path);
+    ensure!(path.is_absolute(), "请输入绝对输出路径");
+    let path = std::path::absolute(path)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    ensure!(
+        path.extension().is_some_and(|s| !s.is_empty())
+            && !name.contains(['<', '>', ':', '"', '|', '?', '*'])
+            && !name.contains(char::is_control),
+        "请输入包含扩展名的有效输出文件名"
+    );
+    ensure!(
+        path.parent().is_some_and(|p| p.is_dir()),
+        "输出目录不存在或无法访问"
+    );
+    ensure!(!path.try_exists()? || path.is_file(), "输出路径不是文件");
+    let path = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("输出路径无效"))?;
+    Ok(OutputPath(path.to_owned()))
+}
+
+pub fn set_output(
+    db: &mut Connection,
+    selected: &Row,
+    OutputPath(path): &OutputPath,
+    running: bool,
+    stale: f64,
+) -> Result<()> {
+    let key = crate::scan::path_key(path);
+    ensure!(
+        key != crate::scan::path_key(&selected.src),
+        "输出不能与输入相同"
+    );
+    let tx = edit(db, selected, Status::Pending, running, stale)?;
+    let conflict: bool = tx.query_row(
+        r"SELECT EXISTS(SELECT 1 FROM jobs WHERE id<>?1 AND
+            (src_key=?2 OR custom_output_key=?2 OR lower(replace(out_path,'/','\'))=?2))",
+        params![selected.id, key],
+        |r| r.get(0),
+    )?;
+    ensure!(!conflict, "路径已被其他任务使用");
+    tx.execute(
+        "UPDATE jobs SET out_path=?,custom_output_key=? WHERE id=?",
+        params![path, key, selected.id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Rotate only the affected pending slots. Their keys remain a permutation of
+/// job IDs, so retries keep their slot and fresh inserts always append.
+pub fn move_pending(
+    db: &mut Connection,
+    selected: &Row,
+    target: usize,
+    running: bool,
+    stale: f64,
+) -> Result<()> {
+    let tx = edit(db, selected, Status::Pending, running, stale)?;
+    let from = selected.queue_order.unwrap_or(selected.id);
+    let to: i64 = tx
+        .query_row(
+            &format!(
+                "SELECT COALESCE(queue_order,id) FROM jobs WHERE status='pending'
+                  ORDER BY {PENDING_ORDER} LIMIT 1 OFFSET ?"
+            ),
+            [target],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("目标位置已变化，已刷新"))?;
+    if from != to {
+        let mut slots = tx.prepare(&format!(
+            "SELECT id,COALESCE(queue_order,id) FROM jobs WHERE status='pending'
+             AND COALESCE(queue_order,id) BETWEEN ? AND ? ORDER BY {PENDING_ORDER}"
+        ))?;
+        let rows = slots
+            .query_map([from.min(to), from.max(to)], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut update = tx.prepare("UPDATE jobs SET queue_order=NULLIF(?1,id) WHERE id=?2")?;
+        let offset = if from < to { 1 } else { rows.len() - 1 };
+        for (i, &(_, slot)) in rows.iter().enumerate() {
+            let id = rows[(i + offset) % rows.len()].0;
+            update.execute(params![slot, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{acquire, get, migrate, next, release, set, stop};
-    use rusqlite::Connection;
+    use super::*;
+    use crate::{config::Config, data::Data, scan::Rules};
+    use std::fs;
+
+    fn config() -> Config {
+        serde_json::from_str(include_str!("../defaults.json")).unwrap()
+    }
 
     #[test]
     fn test_db_legacy_migration_lock_and_recovery() -> anyhow::Result<()> {
         let mut db = Connection::open_in_memory()?;
         let legacy = include_str!("schema.sql")
             .lines()
-            .filter(|l| !l.trim().starts_with("stage"))
+            .filter(|l| {
+                !l.trim().starts_with("stage")
+                    && !l.contains("queue_order")
+                    && !l.contains("custom_output_key")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         db.execute_batch(&legacy)?;
@@ -341,6 +489,7 @@ mod tests {
         acquire(&mut db, 60.)?;
         let job = next(&db)?.unwrap();
         assert_eq!((job.id, job.attempts), (89, 2));
+        assert!(!job.custom_output);
         assert_eq!(job.out.unwrap().to_str(), Some("saved"));
         set(&db, "worker_heartbeat", "0")?;
         assert!(acquire(&mut db, 60.).is_err());
@@ -348,6 +497,91 @@ mod tests {
         assert_eq!(get(&db, "stop_flag")?, "now");
         release(&mut db)?;
         assert_eq!(get(&db, "worker_pid")?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_order_follows_ids_across_pages_and_retries() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO jobs(src_key,src_path) VALUES ('a','a'),('b','b'),('c','c'),('d','d');
+             UPDATE jobs SET status='failed' WHERE id=2;",
+        )?;
+        let mut data = Data::new(&config());
+        data.refresh(&db, Some(2), true)?;
+        let first = Row::load(&db, 1)?;
+        let failed = Row::load(&db, 2)?;
+        assert!(move_pending(&mut db, &failed, 0, false, 60.).is_err());
+        assert!(move_pending(&mut db, &first, 3, false, 60.).is_err());
+        move_pending(&mut db, &first, 2, false, 60.)?;
+        assert!(move_pending(&mut db, &first, 1, false, 60.).is_err());
+        assert_eq!(next(&db)?.unwrap().id, 3);
+        let page = data.page(&db, Status::Pending, false, 0, Some(1), 2)?;
+        assert_eq!(
+            (page.offset, page.selected, page.row().unwrap().id),
+            (2, 2, 1)
+        );
+        let page = data.page(&db, Status::Pending, true, 0, Some(4), 2)?;
+        assert_eq!(
+            (page.total, page.selected, page.row().unwrap().id),
+            (2, 1, 4)
+        );
+        move_pending(&mut db, page.row().unwrap(), 0, false, 60.)?;
+        assert_eq!(next(&db)?.unwrap().id, 4);
+        retry(&db, Some(2))?;
+        db.execute("INSERT INTO jobs(src_key,src_path) VALUES ('e','e')", [])?;
+        data.refresh(&db, None, true)?;
+        let page = data.page(&db, Status::Pending, false, 0, None, 10)?;
+        assert_eq!(
+            page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [4, 2, 3, 1, 5]
+        );
+        acquire(&mut db, 60.)?;
+        assert!(move_pending(&mut db, page.row().unwrap(), 1, false, 60.).is_err());
+        set(&db, "stop_flag", "now")?;
+        assert!(move_pending(&mut db, page.row().unwrap(), 1, true, 60.).is_err());
+        assert_eq!(next(&db)?.unwrap().id, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_output_is_checked_preserved_and_excluded_from_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config();
+        cfg.scan.input_root = dir.path().to_owned();
+        let rules = Rules::new(&cfg);
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        fs::write(dir.path().join("a.mp4"), "a")?;
+        fs::write(dir.path().join("b.mp4"), "b")?;
+        rules.scan(&cfg, Some(&mut db))?;
+        let first = Row::load(&db, 1)?;
+        let second = Row::load(&db, 2)?;
+        for invalid in ["", "relative.mp4", "foo\\"] {
+            assert!(check_output(invalid).is_err());
+        }
+        for conflict in [&first.src, &second.src] {
+            assert!(set_output(&mut db, &first, &check_output(conflict)?, false, 60.).is_err());
+        }
+        let custom = dir.path().join("自定义 01.mp4");
+        let path = &check_output(custom.to_str().unwrap())?;
+        set_output(&mut db, &first, path, false, 60.)?;
+        assert!(set_output(&mut db, &first, path, false, 60.).is_err());
+        assert!(set_output(&mut db, &second, path, false, 60.).is_err());
+        skip(&db, 1, true)?;
+        retry(&db, Some(1))?;
+        let job = next(&db)?.unwrap();
+        assert!(job.custom_output);
+        assert_eq!(job.out.as_deref(), Some(custom.as_path()));
+        fs::write(dir.path().join("a_restored.mp4"), "legacy")?;
+        let resolve = || rules.output(&job.src, job.out.as_deref(), job.custom_output);
+        assert_eq!(resolve()?, (custom.clone(), None));
+        fs::write(&custom, "keep")?;
+        assert_eq!(resolve()?.1.as_ref(), Some(&custom));
+        rules.scan(&cfg, Some(&mut db))?;
+        assert_eq!(summary(&db)?.pending, 2);
+        assert_eq!(fs::read(custom)?, b"keep");
         Ok(())
     }
 }

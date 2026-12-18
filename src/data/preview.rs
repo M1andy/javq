@@ -12,6 +12,7 @@ use super::Row;
 struct Request {
     src: String,
     saved: Option<String>,
+    custom: bool,
     attempts: u32,
     start: Option<f64>,
     modified: Option<f64>,
@@ -23,6 +24,7 @@ impl Request {
     fn matches(&self, row: &Row) -> bool {
         self.src == row.src
             && self.saved == row.out
+            && self.custom == row.custom_output
             && self.attempts == row.attempts
             && self.start == row.start
             && self.modified == row.modified
@@ -31,7 +33,7 @@ impl Request {
 
     fn check(&self, rules: &Rules) -> Output {
         let saved = self.saved.as_deref().map(Path::new);
-        match rules.output(Path::new(&self.src), saved) {
+        match rules.output(Path::new(&self.src), saved, self.custom) {
             Ok((_, Some(existing))) => {
                 let note = if resume(&existing).is_dir() {
                     "已有输出，预计跳过（仍有断点目录，请核查完整性）"
@@ -96,6 +98,7 @@ impl Previews {
                         let request = Arc::new(Request {
                             src: row.src.clone(),
                             saved: row.out.clone(),
+                            custom: row.custom_output,
                             attempts: row.attempts,
                             start: row.start,
                             modified: row.modified,

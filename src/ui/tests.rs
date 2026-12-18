@@ -150,6 +150,54 @@ fn overview_shows_only_the_latest_denoise_bar() {
 }
 
 #[test]
+fn wrap_focus_across_rows_and_state_columns() {
+    let mut v = fixture();
+    for end in [End::Running, End::Finished] {
+        v.end = end;
+        v.focus = Panel::Queue;
+        press(&mut v, KeyCode::Up);
+        assert_eq!(v.focus, Panel::Recent(Skipped));
+        press(&mut v, Char('j'));
+        assert_eq!(v.focus, Panel::Queue);
+        press(&mut v, Char('j'));
+        assert_eq!(v.focus, Panel::State(Pending));
+        press(&mut v, Char('h'));
+        assert_eq!(v.focus, Panel::State(Skipped));
+        press(&mut v, KeyCode::Right);
+        assert_eq!(v.focus, Panel::State(Pending));
+    }
+}
+
+#[test]
+fn editing_keeps_utf8_boundaries_and_captures_shortcuts() {
+    let mut v = fixture();
+    v.screen = Screen::List;
+    v.page = page(&[9]);
+    v.page.rows[0].preview = None;
+    v.page.rows[0].out = None;
+    press(&mut v, Char('e'));
+    let path = "中文目录".repeat(60) + "末尾.mp4";
+    v.editor.as_mut().unwrap().prefill(Some(&path));
+    assert!(frame(&mut v, 80, 24, "").contains("末尾.mp4▏"));
+    press(&mut v, KeyCode::Right);
+    assert_eq!(v.editor.as_ref().unwrap().cursor, 0);
+    press(&mut v, KeyCode::Left);
+    assert_eq!(v.editor.as_ref().unwrap().cursor, path.len());
+    press(&mut v, KeyCode::Home);
+    press(&mut v, KeyCode::Delete);
+    press(&mut v, KeyCode::Right);
+    press(&mut v, KeyCode::Backspace);
+    for c in "q/s?GG".chars() {
+        assert_eq!(press(&mut v, Char(c)), Intent::None);
+    }
+    assert!(v.editor.as_ref().unwrap().text.starts_with("q/s?GG目录"));
+    press(&mut v, Esc);
+    assert_eq!(v.screen, Screen::List);
+    press(&mut v, KeyCode::F(1));
+    assert!(frame(&mut v, 100, 30, "").contains("向上搜索"));
+}
+
+#[test]
 fn dashboard_buffers() {
     let mut v = fixture();
     for (w, h) in [(120, 44), (80, 24), (79, 24), (26, 8), (1, 1)] {
@@ -189,7 +237,8 @@ fn dashboard_buffers() {
     assert_eq!(c.args.len(), 38);
     let (src, command) = (c.row.src.clone(), c.command.clone());
     assert_eq!(press(&mut v, Char('y')), Intent::Copy(src, "参数"));
-    assert_eq!(press(&mut v, Char('Y')), Intent::Copy(command, "完整命令"));
+    assert_eq!(press(&mut v, Char('y')), Intent::Copy(command, "完整命令"));
+    assert_eq!(press(&mut v, Char('Y')), Intent::None);
     press(&mut v, Esc);
     assert!(frame(&mut v, 120, 44, "wide").contains("3/38"));
     v.mono = true;
@@ -245,6 +294,53 @@ fn dialogs_and_keys() {
     assert_eq!(press(&mut v, Char('q')), Intent::Quit);
 }
 #[test]
+fn flat_command_view_and_overview_actions() {
+    let mut v = fixture();
+    for panel in [Panel::File, Panel::Progress, Panel::Input, Panel::Output] {
+        v.focus = panel;
+        assert!(!v.hints().iter().any(|h| h.key == "Enter"));
+        press(&mut v, Enter);
+        assert_eq!(v.screen, Screen::Overview);
+    }
+    v.focus = Panel::Command;
+    press(&mut v, Enter);
+    let args = vec![
+        "jasna.exe".to_owned(),
+        "--input".into(),
+        "中文 路径.mp4".into(),
+        "--tail".into(),
+    ];
+    let c = v.current.as_mut().unwrap();
+    c.command = command_line(&args);
+    c.args = args;
+    let text = frame(&mut v, 80, 24, "");
+    assert_eq!(text.matches("jasna.exe").count(), 1, "{text}");
+    assert!(
+        text.contains("jasna.exe--input\"中文路径.mp4\"--tail"),
+        "{text}"
+    );
+    assert!(v.hints().iter().any(|h| h.key == "yy"));
+    assert!(!v.hints().iter().any(|h| matches!(h.key, "Enter" | "Y")));
+    press(&mut v, Enter);
+    assert_eq!(v.screen, Screen::Detail(Panel::Command));
+    press(&mut v, Char('h'));
+    assert_eq!(v.arg, 3);
+    press(&mut v, KeyCode::Right);
+    assert_eq!(v.arg, 0);
+    let expected = Intent::Copy("jasna.exe".into(), "参数");
+    assert_eq!(press(&mut v, Char('y')), expected);
+    v.yank_until = Some(Instant::now());
+    assert_eq!(press(&mut v, Char('y')), expected);
+    press(&mut v, Char('l'));
+    assert_eq!(
+        press(&mut v, Char('y')),
+        Intent::Copy("--input".into(), "参数")
+    );
+    press(&mut v, Esc);
+    assert_eq!(v.screen, Screen::Overview);
+}
+
+#[test]
 fn fields_and_scrolling() {
     let mut v = fixture();
     press(&mut v, Char('d'));
@@ -263,11 +359,23 @@ fn fields_and_scrolling() {
         assert_eq!(press(&mut v, Char('y')), Intent::Copy(arg, "参数"));
         press(&mut v, Char('l'));
     }
+    assert_eq!(v.arg, 0);
+    v.width = 26;
+    v.height = 8;
     press(&mut v, Enter);
+    assert_eq!(v.screen, Screen::Detail(Panel::File));
     frame(&mut v, 26, 8, "");
     press(&mut v, Char('G'));
     assert!(frame(&mut v, 26, 8, "").contains("--end"));
-    press(&mut v, Esc);
+    let last = v.scroll;
+    press(&mut v, Char('k'));
+    assert_eq!(v.scroll + 1, last);
+    press(&mut v, Char('j'));
+    assert_eq!(v.scroll, last);
+    press(&mut v, Char('j'));
+    assert_eq!(v.scroll, 0);
+    press(&mut v, Char('k'));
+    assert_eq!(v.scroll, last);
     press(&mut v, Char('g'));
     press(&mut v, Char('g'));
     assert_eq!(v.arg, 0);
@@ -277,6 +385,11 @@ fn fields_and_scrolling() {
     press(&mut v, Char('k'));
     assert_eq!(v.live_anchor, Some(11));
     press(&mut v, Char('G'));
+    assert!(v.following && v.live_anchor.is_none());
+    v.live_oldest = 8;
+    press(&mut v, Char('j'));
+    assert_eq!(v.live_anchor, Some(8));
+    press(&mut v, Char('k'));
     assert!(v.following && v.live_anchor.is_none());
 }
 

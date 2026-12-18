@@ -94,13 +94,21 @@ fn send_keys(seq: &str, events: &[i32]) {
                         wRepeatCount: 1,
                         wVirtualKeyCode: if ctrl {
                             67
+                        } else if matches!(ch, '/' | '?') {
+                            0xbf // VK_OEM_2
                         } else {
                             ch.to_ascii_uppercase() as u16
                         },
                         uChar: KEY_EVENT_RECORD_0 {
                             UnicodeChar: ch as u16,
                         },
-                        dwControlKeyState: if ctrl { LEFT_CTRL_PRESSED } else { 0 },
+                        dwControlKeyState: if ctrl {
+                            LEFT_CTRL_PRESSED
+                        } else if ch == '?' {
+                            SHIFT_PRESSED
+                        } else {
+                            0
+                        },
                         ..Default::default()
                     },
                 },
@@ -140,6 +148,33 @@ fn exit(a: &mut App, seq: &str, code: i32) {
     until(|| a.0.try_wait().unwrap().is_some());
     assert_eq!(a.0.wait().unwrap().code(), Some(code));
 }
+#[test]
+fn pending_search_edit_and_reorder() {
+    if !isolated("pending_search_edit_and_reorder") {
+        return;
+    }
+    let original = flags();
+    let f = Fixture::new("ok");
+    let mut a = app(&f, &["run", "--no-scan"]);
+    until(|| flags() != original && screen().contains("暂无任务"));
+    f.run(&["scan"]);
+    until(|| screen().contains("继续处理"));
+    keys("1/02\r");
+    until(|| screen().contains("2/2") && screen().contains("restored"));
+    keys("?01\r");
+    until(|| screen().contains("1/2"));
+    keys("\rj\r");
+    until(|| {
+        f.run(&["list", "--status", "pending", "--limit", "1"])
+            .contains("片名 02")
+    });
+    until(|| screen().contains("restored"));
+    keys("e\u{8}\u{8}\u{8}mkv\r");
+    until(|| f.job(1).2.ends_with(".mkv"));
+    exit(&mut a, "q", 0);
+    assert_eq!(flags(), original);
+}
+
 #[test]
 fn interactive() {
     if !isolated("interactive") {

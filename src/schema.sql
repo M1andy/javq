@@ -5,6 +5,8 @@ CREATE TABLE IF NOT EXISTS jobs(
     src_size    INTEGER,
     src_mtime   REAL,
     out_path    TEXT,
+    custom_output_key TEXT,
+    queue_order INTEGER,
     status      TEXT NOT NULL DEFAULT 'pending'
                 CHECK(status IN ('pending','running','done','failed','skipped')),
     attempts    INTEGER NOT NULL DEFAULT 0,

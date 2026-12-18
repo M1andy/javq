@@ -37,6 +37,10 @@ fn extension(p: &Path) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
+pub fn path_key(path: &str) -> String {
+    path.replace('/', "\\").to_lowercase()
+}
+
 pub fn resume(p: &Path) -> PathBuf {
     p.with_file_name(format!(".{}{RESUME}", stem(p)))
 }
@@ -63,13 +67,22 @@ impl Rules {
     }
 
     /// 启动前再次检查目录，防止扫描后出现的成品被覆盖。
-    pub fn output(&self, src: &Path, saved: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
+    pub fn output(
+        &self,
+        src: &Path,
+        saved: Option<&Path>,
+        custom: bool,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
         if let Some(path) = saved {
             match fs::metadata(path) {
                 Ok(meta) if meta.is_file() => return Ok((path.into(), Some(path.into()))),
                 Ok(_) => anyhow::bail!("输出路径不是文件 {}", path.display()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err).context("无法核验已有输出"),
+            }
+            if custom {
+                // An explicit destination overrides compatible default names.
+                return Ok((path.into(), None));
             }
         }
         let dir = src.parent().context("源文件没有父目录")?;
@@ -246,7 +259,7 @@ impl Rules {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or_else(|e| -e.duration().as_secs_f64());
                 let path = p.to_str().context("源文件名无法用 UTF-8 表示")?.to_owned();
-                let key = path.replace('/', "\\").to_lowercase();
+                let key = path_key(&path);
                 files.push((key, path, meta.len(), mtime));
             }
         }
@@ -273,7 +286,8 @@ impl Rules {
             )?;
             let mut insert = tx.prepare(
                 "INSERT INTO jobs(src_key,src_path,src_size,src_mtime,added_at)
-                 SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE src_key=?1)",
+                 SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE src_key=?1)
+                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE custom_output_key=?1)",
             )?;
             for (key, path, size, mtime) in files {
                 updated += update.execute(params![size, mtime, key])?;

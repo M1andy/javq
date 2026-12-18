@@ -17,6 +17,7 @@ use crate::platform::INTERRUPTS;
 use crate::progress::{clean, Lines, Progress, Tracker};
 
 mod driver;
+mod edit;
 mod input;
 mod list;
 mod render;
@@ -49,7 +50,6 @@ enum Screen {
     List,
     Item,
     Detail(Panel),
-    Argument,
     Disk,
     Help,
 }
@@ -121,6 +121,7 @@ struct View {
     status: Status,
     session: bool,
     arg: usize,
+    yank_until: Option<Instant>,
     scroll: usize,
     max_scroll: usize,
     live: Lines,
@@ -128,7 +129,7 @@ struct View {
     disk_error: Option<String>,
     following: bool,
     horizontal: usize,
-    evicted: bool,
+    live_oldest: usize,
     other_command: String,
     added: usize,
     confirm: Option<Confirm>,
@@ -141,6 +142,9 @@ struct View {
     extra: Option<Panel>,
     state_col: usize,
     prefix: bool,
+    reordering: bool,
+    editor: Option<edit::Editor>,
+    last_search: Option<(String, bool)>,
     selection: HashMap<(Status, bool), (usize, i64)>,
     live_anchor: Option<usize>,
     disk_anchor: Option<usize>,

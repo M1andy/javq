@@ -1,5 +1,77 @@
 use super::*;
-use Panel::{File, Input, Output, Progress, Queue};
+use Panel::{File, Queue};
+
+struct CommandRow {
+    first: usize,
+    last: usize,
+    line: Line<'static>,
+}
+
+impl View {
+    // Keep each argument together where possible, and preserve Windows
+    // quoting on screen. Copying an argument still uses its original value.
+    fn command_rows(&self, width: u16) -> Vec<CommandRow> {
+        let mut rows = Vec::<CommandRow>::new();
+        let Some(c) = &self.current else { return rows };
+        for (i, arg) in c.args.iter().enumerate() {
+            let quoted = crate::config::command_line(std::slice::from_ref(arg));
+            let parts = wrap(&quoted, width);
+            for (part, text) in parts.into_iter().enumerate() {
+                if part > 0
+                    || rows
+                        .last()
+                        .is_none_or(|r| r.line.width() + 1 + text.width() > width as usize)
+                {
+                    rows.push(CommandRow {
+                        first: i,
+                        last: i,
+                        line: Line::default(),
+                    });
+                }
+                let row = rows.last_mut().unwrap();
+                if row.first != i {
+                    row.line.push_span(" ");
+                }
+                row.last = i;
+                row.line.push_span(if i != self.arg {
+                    text.into()
+                } else if self.mono {
+                    text.reversed().bold()
+                } else {
+                    text.fg(BG).bg(YELLOW).bold()
+                });
+            }
+        }
+        rows
+    }
+
+    // In this view scroll tracks the cursor's visual line, so even one
+    // argument longer than the terminal can be browsed without a subview.
+    fn command_cursor(&self, rows: &[CommandRow]) -> usize {
+        if rows
+            .get(self.scroll)
+            .is_some_and(|r| (r.first..=r.last).contains(&self.arg))
+        {
+            self.scroll
+        } else {
+            rows.iter().position(|r| r.last >= self.arg).unwrap_or(0)
+        }
+    }
+
+    pub(in crate::ui) fn move_command(&mut self, delta: isize) {
+        let rows = self.command_rows(self.width.saturating_sub(4) as u16);
+        if rows.is_empty() {
+            return;
+        }
+        self.scroll = input::step(self.command_cursor(&rows), delta, rows.len());
+        let row = &rows[self.scroll];
+        self.arg = if delta == isize::MAX {
+            row.last
+        } else {
+            row.first
+        };
+    }
+}
 
 fn job(row: &Row) -> String {
     let size = size_label(row.size);
@@ -104,7 +176,7 @@ impl View {
             lines.first + lines.rows.len(),
             lines.total
         );
-        if lines.expired || (!disk && self.evicted) {
+        if lines.expired || (!disk && self.live_oldest > 0) {
             caption = format!("早期记录已淘汰 · javq log --id {}   {caption}", row.id)
         }
         f.render_widget(caption.fg(CYAN), meta);
@@ -131,7 +203,6 @@ impl View {
         let mut title = match self.screen {
             Screen::Detail(p) => p.title().into(),
             Screen::Help => "快捷键帮助".into(),
-            Screen::Argument => "参数全文".into(),
             _ => format!("{} · {}", self.status.label(), self.scope()),
         };
         if self.screen == Screen::Detail(File)
@@ -143,12 +214,7 @@ impl View {
                 Field::Command => " · 操作命令",
             }
         }
-        if self.end != End::Running
-            && matches!(
-                self.screen,
-                Screen::Detail(File | Progress | Input | Output | Panel::Command)
-                    | Screen::Argument
-            )
+        if self.end != End::Running && matches!(self.screen, Screen::Detail(File | Panel::Command))
         {
             title += " · 已结束"
         }
@@ -158,7 +224,20 @@ impl View {
                 title += &format!(" · {} / {}", self.arg + 1, c.args.len())
             }
         }
-        let mut area = panel(f, body, &title, true, LABEL);
+        let area = panel(f, body, &title, true, LABEL);
+        if args {
+            let rows = self.command_rows(area.width);
+            self.scroll = self.command_cursor(&rows);
+            let height = area.height as usize;
+            let offset = self
+                .scroll
+                .saturating_sub(height / 2)
+                .min(rows.len().saturating_sub(height));
+            for (row, r) in rows.into_iter().skip(offset).zip(area.rows()) {
+                f.render_widget(row.line, r);
+            }
+            return;
+        }
         let help = (self.screen == Screen::Help).then(|| self.help());
         let s = &self.summary;
         let text = match self.screen {
@@ -183,51 +262,19 @@ impl View {
                 );
                 format!("全库 {n} / {total}\n完成 {} + 失败 {} + 跳过 {}\n待处理 {}  运行 {}\n全库预计剩余时间 {}\n全库预计完成时间 {}",s.done,s.failed,s.skipped,s.pending,s.running,duration(left),eta(self.now,left))
             }
-            screen => {
+            Screen::Detail(File) => {
                 let Some(c) = &self.current else { return };
                 let row = &c.row;
-                match screen {
-                    Screen::Detail(Input) => row.src.clone(),
-                    Screen::Detail(Output) => row.out.clone().unwrap_or_default(),
-                    Screen::Detail(Progress) if row.finish.is_some() => format!(
-                        "{}\n已用耗时 {}\n结束时间 {}",
-                        stage(row),
-                        duration(elapsed(row, self.now)),
-                        time(row.finish)
-                    ),
-                    Screen::Detail(Progress) => format!(
-                        "{}\n已用耗时 {}\n预计剩余时间 {}\n估算依据  {}",
-                        stage(row),
-                        duration(elapsed(row, self.now)),
-                        duration(remaining(row, s, self.now)),
-                        if row.progress.pct > 1. {
-                            "当前进度与已用时间"
-                        } else {
-                            "历史每字节耗时与扫描大小"
-                        }
-                    ),
-                    Screen::Detail(File) => format!(
-                        "{}\n{}\n{}\n操作命令  {}",
-                        job(row),
-                        stage(row),
-                        paths(row),
-                        c.command
-                    ),
-                    Screen::Argument => c
-                        .args
-                        .get(self.arg)
-                        .map_or_else(String::new, |a| argument(a)),
-                    _ => c.command.clone(),
-                }
+                format!(
+                    "{}\n{}\n{}\n操作命令  {}",
+                    job(row),
+                    stage(row),
+                    paths(row),
+                    c.command
+                )
             }
+            _ => return,
         };
-        if args && self.screen != Screen::Argument {
-            if let Some(c) = &self.current {
-                let (top, other) = split(area, 1);
-                area = other;
-                command(f, top, &c.args, self.arg, self.mono)
-            }
-        }
         let lines = text
             .split('\n')
             .flat_map(|s| wrap(s, area.width))

@@ -31,7 +31,7 @@ pub fn run(db: &mut Connection, cfg: &Config, args: Run) -> Result<u8> {
     }
     if args.dry_run {
         if let Some(job) = db::next(db)? {
-            let (out, existing) = rules.output(&job.src, job.out.as_deref())?;
+            let (out, existing) = rules.output(&job.src, job.out.as_deref(), job.custom_output)?;
             let count = db::summary(db)?.pending;
             println!("[dry-run] 待处理任务 {count} 个，首个任务 #{}", job.id);
             if let Some(path) = existing {
@@ -145,7 +145,7 @@ impl Worker<'_> {
                 {
                     return Ok(None);
                 }
-                // The user may have skipped the head or requeued an earlier ID.
+                // Interactive edits can change either the head or its output.
                 let Some(next) = db::next(self.db)? else {
                     return Ok(Some(End::Finished));
                 };
@@ -208,7 +208,9 @@ impl Worker<'_> {
         if !job.src.is_file() {
             return self.reject(job, "skipped", "源文件不存在");
         }
-        let (out, existing) = self.rules.output(&job.src, job.out.as_deref())?;
+        let (out, existing) = self
+            .rules
+            .output(&job.src, job.out.as_deref(), job.custom_output)?;
         if let Some(path) = existing {
             return self.reject(job, "skipped", &existing_note(&path));
         }

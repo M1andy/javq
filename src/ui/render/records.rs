@@ -1,5 +1,34 @@
 use super::*;
 
+// The full task detail starts with metadata. Keep the result visible even
+// when the lower panel only has room for one line.
+fn compact_item(status: Status, row: &Row) -> String {
+    let reason = row.error.as_deref().unwrap_or("未记录");
+    let result = match status {
+        Status::Pending => format!(
+            "预计输出  {}  {}",
+            row.preview.as_deref().unwrap_or_default(),
+            row.note
+        ),
+        Status::Running => format!(
+            "进度 {:.1}%  {}",
+            row.progress.pct,
+            row.progress.stage.as_deref().unwrap_or("启动中")
+        ),
+        Status::Done => format!("实际输出  {}", row.out.as_deref().unwrap_or("未记录")),
+        Status::Failed => format!("失败原因  {reason}"),
+        Status::Skipped => format!("跳过原因  {reason}"),
+    };
+    format!(
+        "{result}\n输入  {}\n#{}  {}  处理 {} 次\n开始时间  {}",
+        row.src,
+        row.id,
+        size_label(row.size),
+        row.attempts,
+        time(row.start)
+    )
+}
+
 impl View {
     pub(super) fn rows(
         &self,
@@ -19,21 +48,27 @@ impl View {
             f.render_widget(empty.fg(LABEL), area);
             return;
         }
-        let narrow = area.width < 46;
+        let height = row_height(area.width as usize) as u16;
         let idw = (self.summary.max_id.to_string().len() + 1).max(5);
         let head = if area.width >= 24 { "序号 " } else { "" };
         let namew = 12.min((area.width as usize).saturating_sub(2 + head.width() + idw + 3));
-        let mut lines = area.rows();
+        let mut remaining = area;
         for (i, row) in page.rows.iter().enumerate() {
-            let Some(r) = lines.next() else { break };
+            let (record, rest) = split(remaining, height);
+            if record.is_empty() {
+                break;
+            }
+            remaining = rest;
+            let (r, next) = split(record, 1);
             let selected = focused && page.offset + i == page.selected;
+            let divider = if selected { LABEL } else { EDGE };
             let mark = if selected { "> " } else { "  " };
             let id = format!("#{}", row.id);
             let name = ellipsis(&number(&row.src), namew);
             let mut line = Line::from(vec![
                 mark.fg(YELLOW),
                 format!("{head}{id:>idw$}").fg(FG),
-                " │ ".fg(EDGE),
+                " │ ".fg(divider),
                 name.clone().fg(FG),
             ]);
             let path = match status {
@@ -46,9 +81,8 @@ impl View {
             } else {
                 String::new()
             };
-            if narrow {
+            if height == 2 {
                 f.render_widget(line, r);
-                let Some(next) = lines.next() else { break };
                 f.render_widget(
                     format!(
                         "{note}{}",
@@ -59,7 +93,7 @@ impl View {
                 );
             } else {
                 line.push_span(
-                    format!("{} │ ", " ".repeat(namew.saturating_sub(name.width()))).fg(EDGE),
+                    format!("{} │ ", " ".repeat(namew.saturating_sub(name.width()))).fg(divider),
                 );
                 line.push_span(note.fg(ORANGE));
                 line.push_span(
@@ -67,12 +101,19 @@ impl View {
                 );
                 f.render_widget(line, r);
             }
+            if selected {
+                let style = if self.mono {
+                    Style::new().reversed()
+                } else {
+                    Style::new().bg(RAIL)
+                };
+                f.buffer_mut().set_style(record, style);
+            }
         }
     }
     pub(super) fn records(&self, f: &mut Frame, body: Rect) {
-        let wide = body.width >= 90 && body.height >= 22;
-        let (a, b) = split(body, body.height - if wide { 9 } else { 0 });
-        let title = format!(
+        let (a, b) = split(body, list_height(body.height as usize) as u16);
+        let mut title = format!(
             "{} · {}  {} / {}",
             self.status.label(),
             self.scope(),
@@ -83,13 +124,107 @@ impl View {
             },
             self.page.total
         );
+        if self.reordering {
+            title = if body.width < 36 {
+                "调序 j/k Enter/Esc结束".into()
+            } else {
+                format!("调序 · j/k 移动 · Enter/Esc 结束 · {title}")
+            };
+        }
         let area = panel(f, a, &title, true, color(self.status));
         self.rows(f, area, &self.page, self.status, self.session, true);
-        if wide {
+        if !b.is_empty() {
             let area = panel(f, b, "选中任务", false, LABEL);
-            let text = self.item();
+            let text = match self.row() {
+                Some(row) if area.height < 5 => compact_item(self.status, row),
+                _ => self.item(),
+            };
             for (line, r) in text.lines().zip(area.rows()) {
                 f.render_widget(ellipsis(line, area.width as usize), r);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, style::Modifier, Terminal};
+
+    #[test]
+    fn list_split_and_cursor_match_pagination() {
+        for (width, height, top, lines) in [
+            (120, 42, 24, 1),
+            (80, 24, 13, 1),
+            (50, 22, 12, 1),
+            (49, 22, 12, 2),
+            (26, 9, 4, 2),
+            (26, 8, 6, 2),
+            (26, 5, 3, 2),
+        ] {
+            let count = ((top - 2) / lines).max(1);
+            assert_eq!(page_size(width, height), count);
+            for status in Status::ALL {
+                let mut view = View {
+                    width,
+                    height,
+                    screen: Screen::List,
+                    status,
+                    reordering: status == Status::Pending,
+                    page: Page {
+                        rows: (1..=count)
+                            .map(|i| Row {
+                                id: i as i64,
+                                src: "中文目录\\样例.mp4".into(),
+                                ..Row::default()
+                            })
+                            .collect(),
+                        selected: count + count - 1,
+                        offset: count,
+                        total: count * 2,
+                        ..Page::default()
+                    },
+                    ..View::default()
+                };
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width as u16, height as u16)).unwrap();
+                for mono in [false, true] {
+                    view.mono = mono;
+                    let frame = terminal.draw(|f| view.draw(f)).unwrap();
+                    let rows: Vec<_> = frame.buffer.content.chunks(width).collect();
+                    let text = |i: usize| rows[i].iter().map(|c| c.symbol()).collect::<String>();
+                    if view.reordering {
+                        assert!(text(1).contains("Enter/Esc"));
+                    }
+                    if height >= 9 {
+                        assert!(text(1 + top).contains('选'));
+                        if height == 9 {
+                            let label = match status {
+                                Status::Pending => '预',
+                                Status::Running => '进',
+                                Status::Done => '实',
+                                Status::Failed => '失',
+                                Status::Skipped => '跳',
+                            };
+                            assert!(text(2 + top).contains(label));
+                        }
+                    } else {
+                        assert!(!(2..height - 1).any(|i| text(i).contains('选')));
+                    }
+                    let selected = 2 + (count - 1) * lines;
+                    assert!(text(selected).contains('>'));
+                    for (y, row) in rows.iter().enumerate().take(top).skip(2) {
+                        for cell in &row[2..width - 2] {
+                            let highlighted = if mono {
+                                assert_eq!(cell.bg, Color::Reset);
+                                cell.modifier.contains(Modifier::REVERSED)
+                            } else {
+                                cell.bg == RAIL
+                            };
+                            assert_eq!(highlighted, (selected..selected + lines).contains(&y));
+                        }
+                    }
+                }
             }
         }
     }

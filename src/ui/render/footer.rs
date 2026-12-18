@@ -1,6 +1,51 @@
 use super::*;
 use ratatui::widgets::Clear;
 
+fn editor_line(editor: &edit::Editor, width: usize) -> Line<'static> {
+    let label = match editor.mode {
+        edit::Mode::Output if editor.check.is_some() => "核验中 Esc 取消 ",
+        edit::Mode::Output => "输出 ",
+        edit::Mode::Search { backwards: false } => "/",
+        edit::Mode::Search { backwards: true } => "?",
+    };
+    let hint = if width >= 72 {
+        " Enter 确定  Esc 取消  Ctrl+U 清空 "
+    } else {
+        ""
+    };
+    let mut space = width.saturating_sub(label.width() + hint.width() + 1);
+    let (before, after) = editor.text.split_at(editor.cursor);
+    let mut start = before.len();
+    let reserve = after.width().min(space / 2);
+    for (i, c) in before.char_indices().rev() {
+        let w = c.width().unwrap_or(0);
+        if w > space - reserve {
+            break;
+        }
+        start = i;
+        space -= w;
+    }
+    let tail: String = after
+        .chars()
+        .take_while(|c| {
+            let w = c.width().unwrap_or(0);
+            if w > space {
+                return false;
+            }
+            space -= w;
+            true
+        })
+        .collect();
+    Line::from(vec![
+        label.fg(YELLOW).bold(),
+        clean(&before[start..]).fg(FG),
+        "▏".fg(YELLOW).bold(),
+        clean(&tail).fg(FG),
+        " ".repeat(space).into(),
+        hint.fg(LABEL),
+    ])
+}
+
 fn cap(h: &Hint, mono: bool, compact: u8) -> Line<'static> {
     let label = match (compact, h.key, h.label) {
         (2, "?", _) => "",
@@ -52,6 +97,10 @@ impl View {
     pub(super) fn footer(&self, f: &mut Frame, area: Rect) {
         f.buffer_mut().set_style(area, Style::new().bg(RAIL).fg(FG));
         let w = area.width as usize;
+        if let Some(editor) = &self.editor {
+            f.render_widget(editor_line(editor, w), area);
+            return;
+        }
         if self.confirm.is_some() && w < 44 && self.dialog_fits() {
             let mut line = Line::default();
             for key in ["h/l", "Enter", "Esc"] {
@@ -116,8 +165,13 @@ impl View {
                 let mut local = hints.iter().filter(|h| !h.right).collect::<Vec<_>>();
                 if mode == 2 {
                     local.sort_by_key(|h| match h.key {
-                        "u" | "s" | "L" | "G" | "Esc" | "j/k" => 0,
-                        _ => 1,
+                        "e" | "/?" | "Enter"
+                            if matches!(self.status, Status::Pending | Status::Done) =>
+                        {
+                            0
+                        }
+                        "u" | "s" | "L" | "G" | "Esc" | "j/k" => 1,
+                        _ => 2,
                     });
                 }
                 for h in local {

@@ -1,4 +1,5 @@
 use super::*;
+use edit::{Editor, Mode};
 use Panel::{Command, File, Input, Live, Output, Progress, Queue, Recent, State};
 use Screen::*;
 use Status::*;
@@ -13,7 +14,21 @@ pub(super) enum Intent {
     Locate(String),
     Load(usize, Option<i64>),
     Select(usize),
+    Move(usize),
+    CheckOutput,
+    SetOutput(db::OutputPath),
+    Search(bool),
     Read,
+}
+
+// Single steps wrap. Page jumps and absolute targets stop at the edges.
+pub(super) fn step(pos: usize, delta: isize, len: usize) -> usize {
+    let last = len.saturating_sub(1);
+    match delta {
+        -1 if pos == 0 => last,
+        1 if pos >= last => 0,
+        _ => pos.saturating_add_signed(delta).min(last),
+    }
 }
 
 impl View {
@@ -71,7 +86,7 @@ impl View {
     }
     pub(super) fn command_mode(&self) -> bool {
         match self.screen {
-            Detail(Command) | Argument => true,
+            Detail(Command) => true,
             Detail(File) => self.field == Field::Command,
             Item => self.status == Running && self.field == Field::Command && self.is_current(),
             _ => false,
@@ -135,6 +150,14 @@ impl View {
             add("Esc", "取消");
             return hints;
         }
+        if self.reordering {
+            add("j/k", "移动任务");
+            add("Enter", "结束调序");
+            add("Esc", "结束调序");
+            return hints;
+        }
+        let searchable =
+            self.screen == List && matches!(self.status, Pending | Done) && self.row().is_some();
         let available = self.current.is_some();
         let path = self.path();
         let writable = !self.readonly && self.stopping.is_empty() && self.dialog_fits();
@@ -153,19 +176,9 @@ impl View {
                         add("Enter", "查看列表");
                         add("1-5", "直达")
                     }
-                    File if available => {
-                        add("Enter", "文件详情");
-                        add("d", "路径与命令")
-                    }
-                    Progress if available => add("Enter", "阶段详情"),
-                    Input | Output if available => {
-                        add("Enter", "展开路径");
-                        paths = true
-                    }
-                    Command if available => {
-                        add("Enter", "浏览参数");
-                        add("Y", "复制命令")
-                    }
+                    File if available => add("d", "路径与命令"),
+                    Input | Output if available => paths = true,
+                    Command if available => add("Enter", "浏览参数"),
                     Live if available => add("Enter", "查看日志"),
                     Recent(_) => add("Enter", "展开列表"),
                     #[cfg(test)]
@@ -177,14 +190,28 @@ impl View {
                 if self.row().is_some() {
                     if self.screen == List {
                         add("j/k", "选择");
-                        add(
-                            "Enter",
-                            if self.status == Failed {
-                                "失败原因"
-                            } else {
-                                "详情"
-                            },
-                        );
+                        if self.status == Pending && writable {
+                            add("Enter", "调序");
+                            add("e", "修改输出路径");
+                            add("i", "详情");
+                        } else {
+                            add(
+                                "Enter",
+                                if self.status == Failed {
+                                    "失败原因"
+                                } else {
+                                    "详情"
+                                },
+                            );
+                        }
+                        if searchable {
+                            add("/?", "正反搜索");
+                            if self.last_search.is_some() {
+                                add("n/N", "重复搜索");
+                            }
+                            add("gg", "顶部");
+                            add("G", "底部");
+                        }
                     } else if !command {
                         add("j/k", "滚动")
                     }
@@ -217,7 +244,7 @@ impl View {
                 }
                 paths = true;
             }
-            Argument | Help => add("j/k", "滚动"),
+            Help => add("j/k", "滚动"),
             Disk => {
                 add("j/k", "滚动");
                 add("gg", "顶部");
@@ -228,14 +255,10 @@ impl View {
             add("h/l", "横向滚动")
         }
         if command && available {
-            if self.screen != Argument {
-                add("h/l", "选择参数")
-            }
+            add("h/l", "选择参数");
             add("y", "复制参数");
-            add("Y", "复制命令");
-            if self.screen != Argument {
-                add("Enter", "展开")
-            }
+            add("yy", "复制命令");
+            add("j/k", "换行");
         }
         if paths && path.is_some() {
             add("y", "复制路径");
@@ -278,7 +301,7 @@ impl View {
                 right("", "只读模式")
             }
             if self.screen != Help {
-                right("?", "帮助")
+                right(if searchable { "F1" } else { "?" }, "帮助")
             }
             if self.end == End::Running {
                 right("q", "做完后停");
@@ -298,7 +321,9 @@ impl View {
         let old = std::mem::replace(&mut self.screen, parent);
         let mut s = String::new();
         for h in self.hints() {
-            if !h.key.is_empty() {
+            if h.key == "/?" {
+                s += "/    向下搜索\n?    向上搜索\n";
+            } else if !h.key.is_empty() {
                 s += &format!("{}    {}\n", h.key, h.label);
             }
         }
@@ -369,11 +394,7 @@ impl View {
             .iter()
             .position(|p| *p == self.focus)
             .unwrap_or_default();
-        let next = if tab {
-            (pos as isize + delta).rem_euclid(len as isize) as usize
-        } else {
-            pos.saturating_add_signed(delta).min(len - 1)
-        };
+        let next = step(pos, delta, len);
         self.focus = panels[next];
         if let State(_) = self.focus {
             if tab {
@@ -384,40 +405,37 @@ impl View {
     }
 
     fn navigate(&mut self, delta: isize) -> Intent {
-        let offset = |start: usize| start.saturating_add_signed(delta);
         let tail = delta == isize::MAX;
         match self.screen {
             Overview => self.move_focus(delta, false),
             List => {
                 if self.page.total > 0 {
-                    return Intent::Select(offset(self.page.selected).min(self.page.total - 1));
+                    return Intent::Select(step(self.page.selected, delta, self.page.total));
                 }
             }
             Detail(Live) => {
-                if tail {
+                let max = self.live.total.saturating_sub(self.live.rows.len());
+                let pos = self.live_anchor.unwrap_or(self.live.first);
+                if tail || (delta == -1 && pos <= self.live_oldest && max > self.live_oldest) {
                     self.live_anchor = None;
                     self.following = true;
                     self.added = 0
-                } else if delta < 0 || !self.following {
-                    self.live_anchor = Some(
-                        offset(self.live_anchor.unwrap_or(self.live.first))
-                            .min(self.live.total.saturating_sub(self.live.rows.len())),
-                    );
+                } else if delta < 0 || !self.following || (delta == 1 && max > self.live_oldest) {
+                    self.live_anchor = Some(step(pos, delta, max + 1).max(self.live_oldest));
                     self.following = false
                 }
             }
             Disk if self.disk_error.is_none() => {
                 self.disk_anchor = (!tail).then(|| {
-                    offset(self.disk_anchor.unwrap_or(self.disk.first))
-                        .min(self.disk.total.saturating_sub(self.disk.rows.len()))
+                    step(
+                        self.disk_anchor.unwrap_or(self.disk.first),
+                        delta,
+                        self.disk.total.saturating_sub(self.disk.rows.len()) + 1,
+                    )
                 })
             }
-            _ if self.command_mode() && self.screen != Argument => {
-                if let Some(c) = &self.current {
-                    self.arg = offset(self.arg).min(c.args.len().saturating_sub(1))
-                }
-            }
-            _ => self.scroll = offset(self.scroll).min(self.max_scroll),
+            _ if self.command_mode() => self.move_command(delta),
+            _ => self.scroll = step(self.scroll, delta, self.max_scroll + 1),
         }
         Intent::None
     }
@@ -473,12 +491,32 @@ impl View {
         use KeyCode::*;
         let code = key.code;
         let gg = std::mem::take(&mut self.prefix);
+        if self.editor.is_some() {
+            return self.edit_key(key);
+        }
         if key.kind == KeyEventKind::Release
             || key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return Intent::None;
+        }
+        let yy = self.yank_until.take().is_some_and(|t| Instant::now() < t);
+        if self.reordering {
+            let delta = match code {
+                Char('j') | Down => 1,
+                Char('k') | Up => -1,
+                Esc | Enter => {
+                    self.reordering = false;
+                    return Intent::None;
+                }
+                _ => return Intent::None,
+            };
+            return if self.page.total > 1 && !self.readonly && self.stopping.is_empty() {
+                Intent::Move(step(self.page.selected, delta, self.page.total))
+            } else {
+                Intent::None
+            };
         }
         if self.confirm.is_some() {
             if key.kind != KeyEventKind::Press {
@@ -490,8 +528,7 @@ impl View {
             let dialog = self.confirm.as_mut().unwrap();
             match code {
                 Esc | Char('q' | 'Q') => self.confirm = None,
-                Left | Char('h') => dialog.yes = false,
-                Right | Char('l') => dialog.yes = true,
+                Left | Right | Char('h' | 'l') => dialog.yes = !dialog.yes,
                 Enter => {
                     let c = self.confirm.take().unwrap();
                     if c.yes {
@@ -538,16 +575,22 @@ impl View {
                         .max()
                         .unwrap_or_default()
                         .saturating_sub(self.width.saturating_sub(4));
-                    self.horizontal = self
-                        .horizontal
-                        .saturating_add_signed(delta * stride as isize)
-                        .min(max)
+                    self.horizontal = match (delta, self.horizontal) {
+                        (-1, 0) => max,
+                        (1, pos) if pos >= max => 0,
+                        _ => self
+                            .horizontal
+                            .saturating_add_signed(delta * stride as isize)
+                            .min(max),
+                    }
                 } else if self.screen == Overview {
-                    self.state_col = self
-                        .state_col
-                        .saturating_add_signed(delta)
-                        .min(Status::ALL.len() - 1);
+                    self.state_col = step(self.state_col, delta, Status::ALL.len());
                     self.focus = State(Status::ALL[self.state_col])
+                } else if self.command_mode() {
+                    if let Some(c) = &self.current {
+                        self.arg = step(self.arg, delta, c.args.len());
+                        self.scroll = 0;
+                    }
                 } else {
                     return self.navigate(delta);
                 }
@@ -558,7 +601,32 @@ impl View {
             Char('r' | 'R') => return Intent::Refresh,
             Esc => self.back(),
             _ if self.screen == Help => {}
-            Char('?') if has("?") => self.push(Help),
+            Char('/' | '?') if has("/?") => {
+                self.feedback = None;
+                self.editor = Some(Editor::new(
+                    Mode::Search {
+                        backwards: code == Char('?'),
+                    },
+                    String::new(),
+                ));
+            }
+            Char('n' | 'N') if has("n/N") => {
+                let (_, backwards) = self.last_search.as_ref().unwrap();
+                return Intent::Search(*backwards ^ (code == Char('N')));
+            }
+            Char('e') if has("e") => {
+                let row = self.row().unwrap();
+                let path = row
+                    .preview
+                    .as_ref()
+                    .or(row.out.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
+                self.feedback = None;
+                self.editor = Some(Editor::new(Mode::Output, path));
+            }
+            Char('i') if has("i") => self.push(Item),
+            F(1) | Char('?') => self.push(Help),
             Char(d @ '1'..='5') => {
                 return self.open_list(Status::ALL[d as usize - '1' as usize], false)
             }
@@ -598,8 +666,11 @@ impl View {
                         self.push(Detail(p))
                     }
                 },
+                List if has("e") => {
+                    self.feedback = None;
+                    self.reordering = true;
+                }
                 List => self.push(Item),
-                _ if self.command_mode() => self.push(Argument),
                 _ => {}
             },
             Char('s' | 'u')
@@ -618,12 +689,15 @@ impl View {
                 if let Some((path, label)) = self.path() {
                     return Intent::Copy(path.into(), label);
                 }
-                if let Some(arg) = self.current.as_ref().and_then(|c| c.args.get(self.arg)) {
-                    return Intent::Copy(arg.clone(), "参数");
+                if let Some(c) = &self.current {
+                    if yy {
+                        return Intent::Copy(c.command.clone(), "完整命令");
+                    }
+                    if let Some(arg) = c.args.get(self.arg) {
+                        self.yank_until = Some(Instant::now() + Duration::from_millis(350));
+                        return Intent::Copy(arg.clone(), "参数");
+                    }
                 }
-            }
-            Char('Y') if has("Y") => {
-                return Intent::Copy(self.current.as_ref().unwrap().command.clone(), "完整命令")
             }
             Char('o') if has("o") => return Intent::Locate(self.path().unwrap().0.into()),
             _ => {}

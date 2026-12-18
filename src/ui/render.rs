@@ -321,6 +321,10 @@ impl View {
 
     fn header(&self, f: &mut Frame, r: Rect) {
         let w = r.width as usize;
+        if let Some(message) = self.feedback.as_ref().filter(|_| self.editor.is_some()) {
+            f.render_widget(ellipsis(message, w).fg(ORANGE), r);
+            return;
+        }
         let (done, total) = self.totals();
         let mut line = Line::from(vec![" javq  ".fg(GREEN).bold()]);
         let mut end = String::new();
@@ -380,9 +384,26 @@ impl View {
     }
 }
 
+fn list_height(body: usize) -> usize {
+    // Keep room for one two-line record and one detail line, including borders.
+    if body < 7 {
+        body
+    } else {
+        (body * 3 + 2) / 5
+    }
+}
+
+fn row_height(inner_width: usize) -> usize {
+    if inner_width < 46 {
+        2
+    } else {
+        1
+    }
+}
+
 pub(super) fn page_size(width: usize, height: usize) -> usize {
-    let details = if width >= 90 && height >= 24 { 9 } else { 0 };
-    (height.saturating_sub(4 + details) / if width < 50 { 2 } else { 1 }).max(1)
+    let rows = list_height(height.saturating_sub(2)).saturating_sub(2);
+    (rows / row_height(width.saturating_sub(4))).max(1)
 }
 
 pub(super) fn log_size(_width: usize, height: usize) -> usize {

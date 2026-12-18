@@ -1,6 +1,7 @@
 //! Read models for the run dashboard. Only the worker reports local commits.
 //! No session state is written to the queue.
 mod preview;
+mod search;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -54,6 +55,14 @@ impl Status {
         }
     }
 
+    fn order(self) -> &'static str {
+        match self {
+            Self::Pending => db::PENDING_ORDER,
+            Self::Done => "finished_at DESC,id DESC",
+            _ => "id",
+        }
+    }
+
     fn count(self, s: &Summary) -> usize {
         (match self {
             Self::Pending => s.pending,
@@ -93,6 +102,8 @@ pub struct Row {
     pub size: Option<u64>,
     pub modified: Option<f64>,
     pub out: Option<String>,
+    pub custom_output: bool,
+    pub queue_order: Option<i64>,
     pub attempts: u32,
     pub start: Option<f64>,
     pub finish: Option<f64>,
@@ -104,7 +115,8 @@ pub struct Row {
 }
 
 const FIELDS: &str = "id,src_path,src_size,NULLIF(out_path,''),attempts,started_at,
-    finished_at,error,exit_code,progress,stage,stage_pct,last_line,src_mtime";
+    finished_at,error,exit_code,progress,stage,stage_pct,last_line,src_mtime,
+    custom_output_key IS NOT NULL,queue_order";
 
 impl Row {
     // Ignore progress and asynchronous preview updates. A new attempt under
@@ -113,6 +125,7 @@ impl Row {
         self.id == other.id
             && self.src == other.src
             && self.out == other.out
+            && self.custom_output == other.custom_output
             && self.size == other.size
             && self.modified == other.modified
             && self.attempts == other.attempts
@@ -141,6 +154,8 @@ impl Row {
             src: r.get(1)?,
             size: r.get(2)?,
             modified: r.get(13)?,
+            custom_output: r.get(14)?,
+            queue_order: r.get(15)?,
             out: r.get(3)?,
             attempts: r.get(4)?,
             start: if no_log { None } else { r.get(5)? },
@@ -319,11 +334,7 @@ impl Data {
         } else if let Some(rows) = local {
             rows.range(offset..offset + take).cloned().collect()
         } else {
-            let order = if status == Status::Done {
-                "finished_at DESC,id DESC"
-            } else {
-                "id"
-            };
+            let order = status.order();
             let mut stmt = db.prepare(&format!(
                 "SELECT {FIELDS} FROM jobs WHERE status=? ORDER BY {order} LIMIT ? OFFSET ?"
             ))?;
@@ -349,12 +360,16 @@ impl Data {
 fn rank(db: &Connection, status: Status, id: i64) -> rusqlite::Result<Option<usize>> {
     // Count strictly preceding rows in the same order as the paginated query.
     // NULL completion times sort after all recorded times, newest ID first.
-    let before = if status == Status::Done {
-        "(j.finished_at > a.finished_at
+    let before = match status {
+        Status::Pending => {
+            "(COALESCE(j.queue_order,j.id),j.id) < (COALESCE(a.queue_order,a.id),a.id)"
+        }
+        Status::Done => {
+            "(j.finished_at > a.finished_at
           OR (a.finished_at IS NULL AND j.finished_at IS NOT NULL)
           OR (j.finished_at IS a.finished_at AND j.id > a.id))"
-    } else {
-        "j.id < a.id"
+        }
+        _ => "j.id < a.id",
     };
     db.query_row(
         &format!(
@@ -551,16 +566,22 @@ mod tests {
         // without an explicit refresh. The cached prediction is no longer valid.
         data.verify(&mut [], false);
         fs::write(&other, "new")?;
-        let start = Instant::now();
-        loop {
-            data.verify(&mut page.rows, false);
-            if page.rows[0].preview.is_some() {
-                break;
+        // Explicitly choosing the same saved path must invalidate the old
+        // compatible-name prediction, even if the path text is unchanged.
+        for (custom, expected) in [(false, &other), (true, &saved)] {
+            page.rows[0].custom_output = custom;
+            let start = Instant::now();
+            loop {
+                data.verify(&mut page.rows, false);
+                if page.rows[0].preview.is_some() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(start.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(page.rows[0].preview.as_deref(), expected.to_str());
         }
-        assert_eq!(page.rows[0].preview.as_deref(), other.to_str());
+        assert!(page.rows[0].note.is_empty());
         page.rows[0].out = Some(dir.path().display().to_string());
         let start = Instant::now();
         loop {

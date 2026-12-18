@@ -21,6 +21,7 @@ pub struct Dashboard {
     reader: Option<history::Reader>,
     failures: HashMap<i64, Failure>,
     pending: Option<mpsc::Receiver<Result<String>>>,
+    copy: Option<(String, &'static str)>,
     probe: Option<(String, mpsc::Receiver<bool>, Instant)>,
     discard: bool,
     held: std::collections::HashSet<KeyCode>,
@@ -64,6 +65,7 @@ impl Dashboard {
             reader: None,
             failures: HashMap::new(),
             pending: None,
+            copy: None,
             probe: None,
             discard: false,
             held: Default::default(),
@@ -95,9 +97,11 @@ impl Dashboard {
             });
             self.view.following = true;
             self.view.live_anchor = None;
+            self.view.live_oldest = 0;
             self.view.added = 0;
             self.view.live = Lines::default();
             self.view.arg = 0;
+            self.view.yank_until = None;
             self.view.offsets.retain(|panel, _| *panel == Panel::Queue);
             if !self.view.contains(Screen::Disk) {
                 self.view.horizontal = 0;
@@ -105,15 +109,7 @@ impl Dashboard {
             let per_attempt = |screen: Screen| {
                 matches!(
                     screen,
-                    Screen::Argument
-                        | Screen::Detail(
-                            Panel::File
-                                | Panel::Input
-                                | Panel::Output
-                                | Panel::Command
-                                | Panel::Progress
-                                | Panel::Live
-                        )
+                    Screen::Detail(Panel::File | Panel::Command | Panel::Live)
                 )
             };
             if per_attempt(self.view.screen) {
@@ -231,6 +227,8 @@ impl Dashboard {
         }
         if lost || replaced {
             // Buffered keys targeted the previously displayed row.
+            v.editor = None;
+            v.reordering = false;
             self.discard = true;
             self.message("任务状态已变化，已刷新".into())
         }
@@ -270,6 +268,13 @@ impl Dashboard {
             self.version = Some(version);
         }
         let v = &mut self.view;
+        if v.editing_queue() && (v.readonly || !v.stopping.is_empty()) {
+            v.editor = None;
+            v.reordering = false;
+            self.discard = true;
+            self.message("执行权已变化或正在停止，已退出编辑".into());
+        }
+        let v = &mut self.view;
         if v.confirm.as_ref().is_some_and(|c| {
             v.readonly
                 || !v.stopping.is_empty()
@@ -304,6 +309,9 @@ impl Dashboard {
             _ => &mut [],
         };
         data.verify(rows, manual);
+        if let Some(editor) = &mut v.editor {
+            editor.prefill(v.page.row().and_then(|row| row.preview.as_deref()));
+        }
     }
     fn background(&mut self) {
         if self
@@ -319,6 +327,15 @@ impl Dashboard {
                     Ok(msg) => format!("✓ {msg}"),
                     Err(e) => format!("✗ {e}"),
                 })
+            }
+        }
+        // Wait for the second y before starting a clipboard write. A newer
+        // copy replaces any queued value, including while Explorer is busy.
+        if self.pending.is_none() && self.view.yank_until.is_none_or(|t| Instant::now() >= t) {
+            if let Some((s, label)) = self.copy.take() {
+                if let Err(e) = self.desktop(move || desktop::copy(&s, label)) {
+                    self.message(format!("✗ {e}"))
+                }
             }
         }
         let v = &mut self.view;
@@ -374,7 +391,7 @@ impl Dashboard {
                 }
             }
             if live_limit > 0 {
-                v.evicted = t.evicted();
+                v.live_oldest = t.oldest();
                 let lines = t.lines(v.live_anchor, live_limit);
                 if lines.expired {
                     v.live_anchor = Some(lines.first);
@@ -410,6 +427,52 @@ impl Dashboard {
         match intent {
             Intent::None => {}
             Intent::Load(i, id) => self.load(db, i, id, false)?,
+            Intent::CheckOutput => {
+                if let Some(editor) = &mut self.view.editor {
+                    editor.start_check()?;
+                }
+            }
+            Intent::Search(backwards) => {
+                let v = &self.view;
+                if let Some((query, _)) = &v.last_search {
+                    let found = self
+                        .data
+                        .as_ref()
+                        .unwrap()
+                        .search(db, v.status, v.session, &v.page, query, backwards)?;
+                    if let Some(i) = found {
+                        self.view.feedback = None;
+                        self.load(db, i, None, false)?;
+                    } else {
+                        self.message(format!("未找到 {query}"));
+                    }
+                }
+            }
+            Intent::Move(_) | Intent::SetOutput(_) => {
+                let v = &self.view;
+                let row = v
+                    .row()
+                    .filter(|_| v.status == Status::Pending && !v.readonly && v.stopping.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("无法修改当前任务"))?;
+                let id = row.id;
+                let running = v.end == End::Running;
+                self.version = None;
+                db.busy_timeout(Duration::from_millis(40))?;
+                let result = match &intent {
+                    Intent::Move(target) => db::move_pending(db, row, *target, running, self.stale),
+                    Intent::SetOutput(path) => db::set_output(db, row, path, running, self.stale),
+                    _ => unreachable!(),
+                };
+                db.busy_timeout(Duration::from_secs(8))?;
+                result?;
+                if matches!(intent, Intent::SetOutput(_)) {
+                    self.view.editor = None;
+                    // Refresh the attempt identity before checking for external changes.
+                    self.load(db, self.view.page.selected, Some(id), false)?;
+                    self.message(format!("✓ #{id} 已保存预计输出路径"));
+                }
+                self.refresh(db, false, false)?;
+            }
             Intent::Select(i) => {
                 let page = &mut self.view.page;
                 if (page.offset..page.offset + page.rows.len()).contains(&i) {
@@ -421,7 +484,7 @@ impl Dashboard {
             }
             Intent::Quit => return Ok(true),
             Intent::Refresh => self.refresh(db, true, false)?,
-            Intent::Copy(s, label) => self.desktop(move || desktop::copy(&s, label))?,
+            Intent::Copy(s, label) => self.copy = Some((s, label)),
             Intent::Locate(s) => self.desktop(move || desktop::locate(&s))?,
             Intent::Read => {
                 if let Some(r) = self.view.row() {
@@ -557,6 +620,15 @@ impl Dashboard {
             KeyEventKind::Repeat => false,
         }
     }
+    // The receiver belongs to this edit only. Esc, a stale selection or
+    // a worker takeover drops it, so a late result cannot modify another job.
+    fn finish_output(&mut self, db: &mut Connection) -> Result<()> {
+        if let Some(result) = self.view.editor.as_mut().and_then(edit::Editor::checked) {
+            self.apply(db, Intent::SetOutput(result?))?;
+        }
+        Ok(())
+    }
+
     fn events(&mut self, db: &mut Connection) -> Result<bool> {
         let running = self.view.end == End::Running;
         let mut keys = Vec::new();
@@ -616,7 +688,10 @@ impl Dashboard {
             }
         }
         self.view.now = db::now();
-        let modal_before_refresh = self.discard || self.view.confirm.is_some();
+        let modal_before_refresh = self.discard
+            || self.view.confirm.is_some()
+            || self.view.editor.is_some()
+            || self.view.reordering;
         self.refresh(db, false, resized)?;
         if self.discard {
             if modal_before_refresh
@@ -650,6 +725,10 @@ impl Dashboard {
                 self.discard = event::poll(Duration::ZERO)?;
                 break;
             }
+        }
+        if let Err(err) = self.finish_output(db) {
+            self.message(format!("✗ {err}"));
+            self.refresh(db, false, resized)?;
         }
         self.background();
         self.terminal
@@ -711,6 +790,161 @@ mod tests {
         app.view.height = 24;
         app.refresh(&db, true, false)?;
         Ok((app, db))
+    }
+
+    fn send(app: &mut Dashboard, db: &mut Connection, code: KeyCode) -> Result<()> {
+        let intent = app.view.key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(!app.apply(db, intent)?);
+        Ok(())
+    }
+
+    fn type_text(app: &mut Dashboard, db: &mut Connection, text: &str) -> Result<()> {
+        for c in text.chars() {
+            send(app, db, KeyCode::Char(c))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_follows_visible_order_and_scope() -> Result<()> {
+        use KeyCode::*;
+        let (mut app, mut db) = fixture()?;
+        db.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(4) UNION ALL SELECT n+1 FROM ids WHERE n<50)
+             INSERT INTO jobs(id,src_key,src_path) SELECT n,n,'影片-'||n FROM ids;
+             UPDATE jobs SET out_path='Query_文件.mp4' WHERE id IN (5,39);
+             UPDATE jobs SET status='done',finished_at=id WHERE id IN (4,7,8,49);",
+        )?;
+        for id in [7, 4, 8] {
+            app.committed(&db, id, Done, None)?;
+        }
+        app.view.remaining = Some(5);
+        app.refresh(&db, true, false)?;
+        type_text(&mut app, &mut db, "1?query_文件")?;
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(app.view.row().unwrap().id, 39);
+        assert!(app.view.page.offset > 0);
+        for (key, id) in [
+            ("n", 5),
+            ("N", 39),
+            ("gg", 3),
+            ("G", 50),
+            ("j", 3),
+            ("k", 50),
+        ] {
+            type_text(&mut app, &mut db, key)?;
+            assert_eq!(app.view.row().unwrap().id, id);
+        }
+        type_text(&mut app, &mut db, "/影片-39")?;
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(app.view.row().unwrap().id, 39);
+        send(&mut app, &mut db, Esc)?;
+        app.view.focus = Panel::Recent(Pending);
+        send(&mut app, &mut db, Enter)?;
+        type_text(&mut app, &mut db, "/#39")?;
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(app.view.page.total, 5);
+        assert_eq!(app.view.page.selected, 0);
+        assert!(app.view.feedback.as_ref().unwrap().contains("未找到"));
+        send(&mut app, &mut db, Esc)?;
+        app.view.focus = Panel::Recent(Done);
+        send(&mut app, &mut db, Enter)?;
+        type_text(&mut app, &mut db, "/影片")?;
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(app.view.row().unwrap().id, 4);
+        type_text(&mut app, &mut db, "n")?;
+        assert_eq!(app.view.row().unwrap().id, 7);
+        type_text(&mut app, &mut db, "3?影片")?;
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(app.view.row().unwrap().id, 4);
+        type_text(&mut app, &mut db, "e")?;
+        assert!(app.view.editor.is_none());
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(app.view.screen, Screen::Item);
+        assert!(!app.view.reordering);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_edits_follow_id_and_cancel_on_replacement() -> Result<()> {
+        use KeyCode::*;
+        let save = |app: &mut Dashboard, db: &mut Connection| -> Result<()> {
+            send(app, db, Enter)?;
+            let start = Instant::now();
+            while app.view.editor.as_ref().is_some_and(|e| e.check.is_some()) {
+                app.finish_output(db)?;
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        let (mut app, mut db) = fixture()?;
+        app.view.end = super::End::Finished;
+        db.execute("UPDATE jobs SET status='pending'", [])?;
+        app.refresh(&db, true, false)?;
+        type_text(&mut app, &mut db, "1")?;
+        send(&mut app, &mut db, Enter)?;
+        type_text(&mut app, &mut db, "k")?;
+        assert_eq!(app.view.page.selected, 2);
+        assert_eq!(app.view.row().unwrap().id, 1);
+        assert_eq!(db::next(&db)?.unwrap().id, 2);
+        type_text(&mut app, &mut db, "j")?;
+        send(&mut app, &mut db, Esc)?;
+        assert_eq!(db::next(&db)?.unwrap().id, 1);
+        assert!(!app.view.reordering && !app.discard);
+        type_text(&mut app, &mut db, "e")?;
+        app.view
+            .key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, &mut db, "q?s")?;
+        assert!(save(&mut app, &mut db).is_err());
+        assert_eq!(app.view.editor.as_ref().unwrap().text, "q?s");
+        app.view
+            .key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL));
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("输出 q 01.mp4");
+        type_text(&mut app, &mut db, dest.to_str().unwrap())?;
+        save(&mut app, &mut db)?;
+        assert!(!app.discard && app.view.editor.is_none());
+        type_text(&mut app, &mut db, "ex")?;
+        send(&mut app, &mut db, Enter)?;
+        send(&mut app, &mut db, Esc)?;
+        app.finish_output(&mut db)?;
+        assert_eq!(db::next(&db)?.unwrap().out, Some(dest));
+        type_text(&mut app, &mut db, "e")?;
+        send(&mut app, &mut db, Enter)?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=1", [])?;
+        app.refresh(&db, true, false)?;
+        app.finish_output(&mut db)?;
+        assert!(app.discard && app.view.editor.is_none());
+        assert_eq!(app.view.row().unwrap().id, 2);
+        assert!(app.view.row().unwrap().out.is_none());
+        app.view.readonly = true;
+        type_text(&mut app, &mut db, "e")?;
+        send(&mut app, &mut db, Enter)?;
+        assert!(!app.view.editing_queue());
+        Ok(())
+    }
+
+    #[test]
+    fn double_y_replaces_the_queued_argument_before_clipboard_io() -> Result<()> {
+        let (mut app, mut db) = fixture()?;
+        app.view.screen = Screen::Detail(Panel::Command);
+        app.view.current = Some(Current {
+            args: vec!["jasna".into(), "--test".into()],
+            command: "jasna --test".into(),
+            ..Default::default()
+        });
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        let first = app.view.key(y);
+        app.apply(&mut db, first)?;
+        app.background();
+        assert!(app.pending.is_none());
+        assert_eq!(app.copy, Some(("jasna".into(), "参数")));
+        let second = app.view.key(y);
+        app.apply(&mut db, second)?;
+        assert!(app.view.yank_until.is_none());
+        assert_eq!(app.copy, Some(("jasna --test".into(), "完整命令")));
+        Ok(())
     }
 
     #[test]

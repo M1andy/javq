@@ -120,13 +120,13 @@ const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 impl Tracker {
-    pub fn evicted(&self) -> bool {
-        self.total > self.recent.len()
+    pub fn oldest(&self) -> usize {
+        self.total - self.recent.len()
     }
 
     /// 行号从 0 开始，淘汰旧行时不改变其余行的编号。
     pub fn lines(&self, anchor: Option<usize>, limit: usize) -> Lines {
-        let oldest = self.total - self.recent.len();
+        let oldest = self.oldest();
         let tail = self.total.saturating_sub(limit).max(oldest);
         let first = anchor
             .unwrap_or(tail)
@@ -436,7 +436,7 @@ mod log_tests {
         assert!(page.rows[0].contains("12%"));
         assert_eq!(page.total, 1);
         assert_eq!(t.bytes, page.rows[0].len());
-        assert!(!t.evicted());
+        assert_eq!(t.oldest(), 0);
         Ok(())
     }
 
