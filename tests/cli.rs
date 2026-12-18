@@ -249,3 +249,6 @@ fn test_worker_exclusive_stop_and_resume() {
         }
     }
 }
+
+#[path = "fixtures/console.rs"]
+mod console;

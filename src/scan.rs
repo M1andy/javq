@@ -64,8 +64,13 @@ impl Rules {
 
     /// 启动前再次检查目录，防止扫描后出现的成品被覆盖。
     pub fn output(&self, src: &Path, saved: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
-        if let Some(path) = saved.filter(|p| p.is_file()) {
-            return Ok((path.into(), Some(path.into())));
+        if let Some(path) = saved {
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => return Ok((path.into(), Some(path.into()))),
+                Ok(_) => anyhow::bail!("输出路径不是文件 {}", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err).context("无法核验已有输出"),
+            }
         }
         let dir = src.parent().context("源文件没有父目录")?;
         let folder = dir

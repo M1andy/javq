@@ -20,4 +20,5 @@ CREATE TABLE IF NOT EXISTS jobs(
     last_line   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_jobs_finished ON jobs(status,finished_at DESC,id DESC);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);

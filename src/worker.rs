@@ -1,5 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -7,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::{data::Status, history};
 use anyhow::{ensure, Result};
-use chrono::Local;
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::config::{command_line, Config};
@@ -16,7 +15,7 @@ use crate::db::{self, Job};
 use crate::platform::{self, Group, INTERRUPTS};
 use crate::progress::{self, clean, Progress, Tracker};
 use crate::scan::{resume, Rules};
-use crate::ui::{Current, Dashboard};
+use crate::ui::{Dashboard, End};
 use crate::Run;
 
 pub fn run(db: &mut Connection, cfg: &Config, args: Run) -> Result<u8> {
@@ -52,16 +51,26 @@ pub fn run(db: &mut Connection, cfg: &Config, args: Run) -> Result<u8> {
 
     platform::install()?;
     db::acquire(db, cfg.queue.heartbeat_stale_sec)?;
-    let result = Worker {
+    let mut worker = Worker {
         db,
         cfg,
         rules,
-        ui: Dashboard::start(),
-    }
-    .process(args);
-    let release = db::release(db);
-    let (done, code) = result?;
-    release?;
+        ui: Dashboard::start(cfg),
+        remaining: args.max,
+        graceful: false,
+    };
+    let mut done = 0;
+    let code = loop {
+        let result = worker.process(&args, &mut done);
+        let release = db::release(worker.db);
+        let end = result?;
+        release?;
+        let Some(end) = end else { break 130 };
+        if !worker.ui.finish(worker.db, end, worker.remaining, done)? {
+            break 0;
+        }
+    };
+    drop(worker);
     let s = db::summary(db)?;
     println!(
         "本次完成 {done} 个\n队列现状  待处理 {} | 完成 {} | 失败 {} | 跳过 {}",
@@ -98,6 +107,8 @@ struct Worker<'a> {
     cfg: &'a Config,
     rules: Rules,
     ui: Dashboard,
+    remaining: Option<u32>,
+    graceful: bool,
 }
 
 struct Attempt<'a> {
@@ -108,34 +119,82 @@ struct Attempt<'a> {
 }
 
 impl Worker<'_> {
-    fn process(&mut self, args: Run) -> Result<(u32, u8)> {
-        let mut done = 0;
-        let mut processed = 0;
+    fn process(&mut self, args: &Run, done: &mut u32) -> Result<Option<End>> {
+        let mut attempted = false;
         loop {
             if INTERRUPTS.load(Ordering::SeqCst) > 0 || !db::get(self.db, "stop_flag")?.is_empty() {
-                return Ok((done, 130));
+                return Ok(None);
             }
-            if args.max.is_some_and(|max| processed >= max) {
-                break;
+            if self.remaining == Some(0) {
+                return Ok(Some(End::Limit));
             }
-            let Some(job) = db::next(self.db)? else { break };
-            match self.attempt(&job)? {
-                Outcome::Done => done += 1,
-                Outcome::Interrupted => return Ok((done, 130)),
-                Outcome::Failed if args.fail_fast => break,
-                Outcome::Changed => continue,
-                _ => {}
+            let Some(mut job) = db::next(self.db)? else {
+                return Ok(Some(if attempted || *done > 0 {
+                    End::Finished
+                } else {
+                    End::Empty
+                }));
+            };
+
+            if attempted && self.ui.interactive() {
+                if self.ui.tick(self.db, self.remaining, "", None)? {
+                    return Ok(None);
+                }
+                if INTERRUPTS.load(Ordering::SeqCst) > 0
+                    || !db::get(self.db, "stop_flag")?.is_empty()
+                {
+                    return Ok(None);
+                }
+                // The user may have skipped the head or requeued an earlier ID.
+                let Some(next) = db::next(self.db)? else {
+                    return Ok(Some(End::Finished));
+                };
+                job = next;
             }
-            processed += 1;
+            let outcome = self.attempt(&job)?;
+            if matches!(outcome, Outcome::Changed) {
+                continue;
+            }
+            attempted = true;
+            self.remaining = self.remaining.map(|n| n - 1);
+            if matches!(outcome, Outcome::Done) {
+                *done += 1
+            }
+            if self.graceful
+                || matches!(outcome, Outcome::Interrupted)
+                || INTERRUPTS.load(Ordering::SeqCst) > 0
+                || !db::get(self.db, "stop_flag")?.is_empty()
+            {
+                return Ok(None);
+            }
+            if matches!(outcome, Outcome::Failed) && args.fail_fast {
+                return Ok(Some(End::FailFast));
+            }
         }
-        Ok((done, 0))
     }
 
-    fn reject(&self, job: &Job, status: &str, note: &str) -> Result<Outcome> {
-        self.db.execute(
-            "UPDATE jobs SET status=?,error=?,progress=0,finished_at=?
-             WHERE id=? AND status='pending'",
+    fn reject(&mut self, job: &Job, status: &str, note: &str) -> Result<Outcome> {
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            return Ok(Outcome::Interrupted);
+        }
+        let changed = self.db.execute(
+            "UPDATE jobs SET status=?,error=?,progress=0,finished_at=?,exit_code=NULL
+             WHERE id=? AND status='pending'
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key='stop_flag' AND value!='')",
             params![status, note, db::now(), job.id],
+        )?;
+        if changed == 0 {
+            return Ok(Outcome::Changed);
+        }
+        self.ui.committed(
+            self.db,
+            job.id,
+            if status == "failed" {
+                Status::Failed
+            } else {
+                Status::Skipped
+            },
+            None,
         )?;
         self.ui.notice(&format!("[{status} #{}] {note}", job.id));
         Ok(if status == "failed" {
@@ -168,7 +227,12 @@ impl Worker<'_> {
             command: command_line(&args),
             start: db::now(),
         };
-        let log = match open_log(job) {
+        // Output checks may have blocked on another drive. Do not append a
+        // phantom attempt if a stop arrived while resolving the destination.
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 || !db::get(self.db, "stop_flag")?.is_empty() {
+            return Ok(Outcome::Interrupted);
+        }
+        let (log, mark) = match history::open(job.id, job.attempts + 1, a.start) {
             Ok(f) => f,
             Err(e) => return self.reject(job, "failed", &format!("无法写入日志 {e}")),
         };
@@ -190,7 +254,8 @@ impl Worker<'_> {
             }
             tx.commit()?;
         }
-        self.ui.reset();
+        self.ui
+            .begin(self.db, job.id, args, &a.command, Arc::clone(&tracker))?;
         self.ui.notice(&format!("开始 #{}  {}", job.id, a.command));
         let mut group = match Group::spawn(&mut cmd) {
             Ok(g) => g,
@@ -201,6 +266,8 @@ impl Worker<'_> {
                     params![note, db::now(), job.id],
                 )?;
                 self.ui.notice(&note);
+                self.ui
+                    .committed(self.db, job.id, Status::Failed, mark.finish())?;
                 return Ok(Outcome::Failed);
             }
         };
@@ -234,7 +301,7 @@ impl Worker<'_> {
         db::clear_child(&tx)?;
         save(&tx, job.id, &tracker.state)?;
         let outcome = match &result {
-            Ok((0, _)) => {
+            Ok((0, false)) => {
                 tx.execute(
                     "UPDATE jobs SET status='done',progress=100,
                      stage_pct=CASE WHEN stage IS NOT NULL THEN 100 END,
@@ -270,6 +337,22 @@ impl Worker<'_> {
             }
         };
         tx.commit()?;
+        drop(tracker);
+        let status = match outcome {
+            Outcome::Done => Status::Done,
+            Outcome::Failed if job.attempts + 1 >= self.cfg.queue.max_attempts => Status::Failed,
+            _ => Status::Pending,
+        };
+        self.ui.committed(
+            self.db,
+            job.id,
+            status,
+            if status == Status::Failed {
+                mark.finish()
+            } else {
+                None
+            },
+        )?;
         let (_, interrupted) = result?;
         Ok(if interrupted {
             Outcome::Interrupted
@@ -325,30 +408,61 @@ impl Worker<'_> {
                 .map_err(|_| anyhow::anyhow!("进度解析异常"))?
                 .state
                 .clone();
-            if due(last_write, q.progress_write_sec) {
-                let tx = self.db.transaction()?;
-                save(&tx, a.job.id, &p)?;
-                db::set(&tx, "worker_heartbeat", &db::now().to_string())?;
-                tx.commit()?;
+            if due(last_write, q.progress_write_sec)
+                && try_write(self.db, |tx| {
+                    save(tx, a.job.id, &p)?;
+                    db::set(tx, "worker_heartbeat", &db::now().to_string())
+                })?
+            {
                 last_write = Some(Instant::now());
             }
-            let current = Current {
-                job: a.job,
-                output: &a.output,
-                command: &a.command,
-                start: a.start,
-                progress: &p,
-                stopping: if stopping.is_some() { "now" } else { &flag },
+            let stop = if stopping.is_some() {
+                "now"
+            } else if self.graceful {
+                "graceful"
+            } else {
+                &flag
             };
-            if self.ui.tick(self.db, &current)? {
-                self.db.execute(
-                    "UPDATE meta SET value='graceful' WHERE key='stop_flag' AND value=''",
-                    [],
-                )?;
-                flag = "graceful".into();
+            if self.ui.tick(
+                self.db,
+                self.remaining.map(|n| n - 1),
+                stop,
+                Some((a.job.id, &p)),
+            )? {
+                self.graceful = true;
+            }
+            if self.graceful
+                && flag.is_empty()
+                && try_write(self.db, |tx| {
+                    tx.execute(
+                        "UPDATE meta SET value='graceful' WHERE key='stop_flag' AND value=''",
+                        [],
+                    )?;
+                    Ok(())
+                })?
+            {
+                flag = db::get(self.db, "stop_flag")?;
             }
             thread::sleep(tick);
         }
+    }
+}
+
+// Contention can defer a progress update, but must not defer interrupt handling.
+fn try_write(
+    db: &mut Connection,
+    write: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<bool> {
+    db.busy_timeout(Duration::from_millis(30))?;
+    let result = (|| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write(&tx)?;
+        tx.commit()
+    })();
+    db.busy_timeout(Duration::from_secs(8))?;
+    match result {
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(false),
+        other => other.map(|()| true),
     }
 }
 
@@ -357,21 +471,6 @@ fn join_reader(reader: thread::JoinHandle<io::Result<()>>) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("日志读取线程异常"))??;
     Ok(())
-}
-
-fn open_log(job: &Job) -> io::Result<fs::File> {
-    fs::create_dir_all("logs")?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(format!("logs/{}.log", job.id))?;
-    writeln!(
-        file,
-        "\n===== {} attempt {} =====",
-        Local::now().format("%Y-%m-%d %H:%M:%S"),
-        job.attempts + 1
-    )?;
-    Ok(file)
 }
 
 fn due(last: Option<Instant>, seconds: f64) -> bool {

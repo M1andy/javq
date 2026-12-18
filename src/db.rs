@@ -61,7 +61,7 @@ pub fn set(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn owner(db: &Connection, stale: f64) -> Result<Option<u32>> {
+pub fn owner(db: &Connection, stale: f64) -> Result<Option<u32>> {
     let Ok(pid) = get(db, "worker_pid")?.parse::<u32>() else {
         return Ok(None);
     };
@@ -88,9 +88,31 @@ pub fn clear_child(db: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn acquire(db: &mut Connection, stale: f64) -> Result<()> {
+    claim(db, stale, false)
+}
+
+pub fn resume(db: &mut Connection, stale: f64) -> Result<()> {
+    claim(db, stale, true)
+}
+
+fn claim(db: &mut Connection, stale: f64, continuing: bool) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(pid) = owner(&tx, stale)? {
         anyhow::bail!("已有队列 worker 在运行 (PID {pid})");
+    }
+    if continuing {
+        ensure!(
+            platform::INTERRUPTS.load(std::sync::atomic::Ordering::SeqCst) == 0,
+            "继续已取消"
+        );
+        ensure!(
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE status='pending')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "暂无待处理任务"
+        );
     }
     if let Ok(pid) = get(&tx, "jasna_pid")?.parse::<u32>() {
         let token = get(&tx, "jasna_identity")?;
@@ -167,13 +189,12 @@ pub struct Job {
     pub id: i64,
     pub src: PathBuf,
     pub out: Option<PathBuf>,
-    pub size: u64,
     pub attempts: u32,
 }
 
 pub fn next(db: &Connection) -> rusqlite::Result<Option<Job>> {
     db.query_row(
-        "SELECT id,src_path,NULLIF(out_path,''),COALESCE(src_size,0),attempts
+        "SELECT id,src_path,NULLIF(out_path,''),attempts
          FROM jobs WHERE status='pending' ORDER BY id LIMIT 1",
         [],
         |r| {
@@ -181,15 +202,14 @@ pub fn next(db: &Connection) -> rusqlite::Result<Option<Job>> {
                 id: r.get(0)?,
                 src: r.get::<_, String>(1)?.into(),
                 out: r.get::<_, Option<String>>(2)?.map(PathBuf::from),
-                size: r.get(3)?,
-                attempts: r.get(4)?,
+                attempts: r.get(3)?,
             })
         },
     )
     .optional()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Summary {
     pub pending: u64,
     pub running: u64,
@@ -198,7 +218,8 @@ pub struct Summary {
     pub skipped: u64,
     pub bytes: f64,
     pub seconds_per_byte: Option<f64>,
-    pub upcoming: Vec<(i64, String)>,
+    pub unknown: bool,
+    pub max_id: i64,
     pub failure: Option<(i64, String)>,
 }
 
@@ -207,10 +228,11 @@ pub fn summary(db: &Connection) -> Result<Summary> {
     let mut s = Summary::default();
     {
         let mut stmt =
-            tx.prepare("SELECT status,COUNT(*),TOTAL(src_size) FROM jobs GROUP BY status")?;
+            tx.prepare("SELECT status,COUNT(*),TOTAL(src_size),COUNT(CASE WHEN src_size>0 THEN 1 END),MAX(id) FROM jobs GROUP BY status")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let count = row.get(1)?;
+            s.max_id = s.max_id.max(row.get(4)?);
             match row.get::<_, String>(0)?.as_str() {
                 "done" => s.done = count,
                 "failed" => s.failed = count,
@@ -219,6 +241,7 @@ pub fn summary(db: &Connection) -> Result<Summary> {
                 "pending" => {
                     s.pending = count;
                     s.bytes = row.get(2)?;
+                    s.unknown = row.get::<_, u64>(3)? != count;
                 }
                 _ => {}
             }
@@ -230,10 +253,6 @@ pub fn summary(db: &Connection) -> Result<Summary> {
         [],
         |r| r.get(0),
     )?;
-    s.upcoming = tx
-        .prepare("SELECT id,src_path FROM jobs WHERE status='pending' ORDER BY id LIMIT 3")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
     s.failure = tx
         .query_row(
             "SELECT id,src_path FROM jobs WHERE status='failed' ORDER BY id LIMIT 1",
@@ -246,12 +265,57 @@ pub fn summary(db: &Connection) -> Result<Summary> {
 }
 
 pub fn retry(db: &Connection, id: Option<i64>) -> Result<()> {
-    let n = db.execute(
-        "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL
-         WHERE (?1 IS NULL OR id=?1) AND status IN ('failed','skipped')",
-        params![id],
-    )?;
+    let n = reset(db, id, None)?;
     println!("已重置 {n} 个失败或跳过的任务");
+    Ok(())
+}
+
+fn reset(db: &Connection, id: Option<i64>, expected: Option<&str>) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL
+         WHERE (?1 IS NULL OR id=?1) AND status IN ('failed','skipped') AND (?2 IS NULL OR status=?2)",
+        params![id,expected],
+    )
+}
+
+pub fn skip(db: &Connection, id: i64, interactive: bool) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE jobs SET status='skipped',
+       error=CASE WHEN ?2 THEN '手动跳过' ELSE error END,
+       finished_at=CASE WHEN ?2 THEN ?3 ELSE finished_at END
+       WHERE id=?1 AND (status='pending' OR (NOT ?2 AND status='failed'))",
+        params![id, interactive, now()],
+    )
+}
+
+pub fn change(
+    db: &mut Connection,
+    selected: &crate::data::Row,
+    expected: crate::data::Status,
+    running: bool,
+    stale: f64,
+) -> Result<()> {
+    use crate::data::Status;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let holder = owner(&tx, stale)?;
+    ensure!(holder == running.then(process::id), "执行权已变化，已刷新");
+    ensure!(
+        platform::INTERRUPTS.load(std::sync::atomic::Ordering::SeqCst) == 0,
+        "操作已取消"
+    );
+    if running {
+        ensure!(get(&tx, "stop_flag")?.is_empty(), "正在停止");
+    }
+    let id = selected.id;
+    let current = crate::data::Row::load(&tx, id)?;
+    ensure!(current.same_attempt(selected), "任务状态已变化，已刷新");
+    let n = match expected {
+        Status::Pending => skip(&tx, id, true)?,
+        Status::Failed | Status::Skipped => reset(&tx, Some(id), Some(expected.key()))?,
+        _ => 0,
+    };
+    ensure!(n == 1, "任务状态已变化，已刷新");
+    tx.commit()?;
     Ok(())
 }
 

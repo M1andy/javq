@@ -1,5 +1,7 @@
 mod config;
+mod data;
 mod db;
+mod history;
 mod platform;
 mod progress;
 mod scan;
@@ -24,7 +26,10 @@ struct Cli {
 enum Action {
     /// 扫描目录，新增任务并更新待处理文件
     Scan,
-    /// 处理队列，在交互终端显示实时面板
+    /// 处理队列，在交互终端显示可浏览的工作台
+    #[command(
+        after_long_help = "交互终端中按 1–5 查看全库，? 查看按键，q 做完当前后停，Ctrl+C 中断。\n处理结束后释放 worker 锁，按 q 退出。允许继续时可按 c 确认续跑。\n重定向输入或输出时使用纯文本，处理结束即退出。"
+    )]
     Run(Run),
     /// 当前任务完成后停止
     Stop {
@@ -117,10 +122,7 @@ fn execute() -> Result<u8> {
         Action::List { status, limit } => ui::list(&db::open()?, status, limit)?,
         Action::Retry { id, .. } => db::retry(&db::open()?, id)?,
         Action::Skip { id } => {
-            let n = db::open()?.execute(
-                "UPDATE jobs SET status='skipped' WHERE id=? AND status IN ('pending','failed')",
-                [id],
-            )?;
+            let n = db::skip(&db::open()?, id, false)?;
             println!(
                 "任务 #{id} {}",
                 if n == 1 {

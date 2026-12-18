@@ -1,0 +1,762 @@
+use super::*;
+use crate::config::Config;
+use std::sync::{mpsc, Arc};
+
+struct Failure {
+    start: Option<f64>,
+    finish: Option<f64>,
+    segment: Option<history::Segment>,
+    truncated: bool,
+}
+
+pub struct Dashboard {
+    terminal: Option<DefaultTerminal>,
+    view: View,
+    data: Option<Data>,
+    tracker: Option<Arc<Mutex<Tracker>>>,
+    last: Option<Instant>,
+    version: Option<i64>,
+    stale: f64,
+    feedback_at: Option<Instant>,
+    reader: Option<history::Reader>,
+    failures: HashMap<i64, Failure>,
+    pending: Option<mpsc::Receiver<Result<String>>>,
+    probe: Option<(String, mpsc::Receiver<bool>, Instant)>,
+    discard: bool,
+    held: std::collections::HashSet<KeyCode>,
+}
+
+impl Drop for Dashboard {
+    fn drop(&mut self) {
+        if self.terminal.is_some() {
+            let _ = ratatui::try_restore();
+        }
+    }
+}
+
+impl Dashboard {
+    pub fn start(cfg: &Config) -> Self {
+        let terminal = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            ratatui::try_init()
+                .map_err(|_| {
+                    let _ = ratatui::try_restore();
+                })
+                .ok()
+        } else {
+            None
+        };
+        Self::new(cfg, terminal)
+    }
+    fn new(cfg: &Config, terminal: Option<DefaultTerminal>) -> Self {
+        Self {
+            data: terminal.as_ref().map(|_| Data::new(cfg)),
+            terminal,
+            view: View {
+                mono: std::env::var_os("NO_COLOR").is_some(),
+                following: true,
+                ..View::default()
+            },
+            tracker: None,
+            last: None,
+            version: None,
+            stale: cfg.queue.heartbeat_stale_sec,
+            feedback_at: None,
+            reader: None,
+            failures: HashMap::new(),
+            pending: None,
+            probe: None,
+            discard: false,
+            held: Default::default(),
+        }
+    }
+    pub fn interactive(&self) -> bool {
+        self.terminal.is_some()
+    }
+    pub fn notice(&self, message: &str) {
+        if self.terminal.is_none() {
+            println!("{}", clean(message))
+        }
+    }
+    pub fn begin(
+        &mut self,
+        db: &Connection,
+        id: i64,
+        args: Vec<String>,
+        command: &str,
+        tracker: Arc<Mutex<Tracker>>,
+    ) -> Result<()> {
+        self.last = None;
+        if self.terminal.is_some() {
+            let row = Row::load(db, id)?;
+            self.view.current = Some(Current {
+                row,
+                args,
+                command: command.into(),
+            });
+            self.view.following = true;
+            self.view.live_anchor = None;
+            self.view.added = 0;
+            self.view.live = Lines::default();
+            self.view.arg = 0;
+            self.view.offsets.retain(|panel, _| *panel == Panel::Queue);
+            if !self.view.contains(Screen::Disk) {
+                self.view.horizontal = 0;
+            }
+            let per_attempt = |screen: Screen| {
+                matches!(
+                    screen,
+                    Screen::Argument
+                        | Screen::Detail(
+                            Panel::File
+                                | Panel::Input
+                                | Panel::Output
+                                | Panel::Command
+                                | Panel::Progress
+                                | Panel::Live
+                        )
+                )
+            };
+            if per_attempt(self.view.screen) {
+                self.view.scroll = 0
+            }
+            for entry in &mut self.view.stack {
+                if per_attempt(entry.screen) {
+                    entry.scroll = 0
+                }
+            }
+            self.tracker = Some(tracker);
+            self.version = None;
+        }
+        Ok(())
+    }
+    pub fn committed(
+        &mut self,
+        db: &Connection,
+        id: i64,
+        status: Status,
+        segment: Option<history::Segment>,
+    ) -> Result<()> {
+        if let Some(data) = &mut self.data {
+            data.record(db, id, status)?;
+            if let Some(c) = self
+                .view
+                .current
+                .as_mut()
+                .filter(|c| c.row.id == id && c.row.finish.is_none())
+            {
+                c.row.finish = Some(db::now());
+                if status == Status::Done {
+                    c.row.progress.pct = 100.;
+                    c.row.progress.stage_pct = 100.;
+                }
+            }
+            self.failures.remove(&id);
+            if status == Status::Failed {
+                let row = Row::load(db, id)?;
+                let truncated = segment.is_some()
+                    && self
+                        .tracker
+                        .as_ref()
+                        .is_some_and(|t| t.lock().is_ok_and(|t| t.truncated));
+                self.failures.insert(
+                    id,
+                    Failure {
+                        start: row.start,
+                        finish: row.finish,
+                        segment,
+                        truncated,
+                    },
+                );
+            }
+            self.version = None;
+        }
+        Ok(())
+    }
+    fn message(&mut self, message: String) {
+        self.view.feedback = Some(clean(&message));
+        self.feedback_at = Some(Instant::now())
+    }
+    fn selected(&mut self) {
+        let v = &mut self.view;
+        let key = (v.status, v.session);
+        v.truncated = false;
+        if let Some(r) = v.page.row() {
+            v.selection.insert(key, (v.page.selected, r.id));
+            v.truncated = self
+                .failures
+                .get(&r.id)
+                .is_some_and(|f| f.start == r.start && f.finish == r.finish && f.truncated);
+        } else {
+            v.selection.remove(&key);
+        }
+    }
+
+    fn load(
+        &mut self,
+        db: &Connection,
+        index: usize,
+        anchor: Option<i64>,
+        reloading: bool,
+    ) -> Result<()> {
+        let v = &mut self.view;
+        let page = self.data.as_ref().unwrap().page(
+            db,
+            v.status,
+            v.session,
+            index,
+            anchor,
+            render::page_size(v.width, v.height),
+        )?;
+        let replaced = reloading
+            && match (v.row(), page.row()) {
+                (Some(old), Some(new)) => !old.same_attempt(new),
+                (None, None) => false,
+                _ => true,
+            };
+        let lost = page.lost;
+        v.page = page;
+        if v.status == Status::Running && v.readonly {
+            v.other_command = db::get(db, "jasna_command")?;
+        }
+        if replaced {
+            self.reader = None;
+            v.confirm = None;
+
+            if v.contains(Screen::Item) || v.contains(Screen::Disk) {
+                while v.screen != Screen::List && !v.stack.is_empty() {
+                    v.back()
+                }
+            }
+            v.field = Field::Input;
+        }
+        if lost || replaced {
+            // Buffered keys targeted the previously displayed row.
+            self.discard = true;
+            self.message("任务状态已变化，已刷新".into())
+        }
+        self.selected();
+        Ok(())
+    }
+    fn refresh(&mut self, db: &Connection, manual: bool, resized: bool) -> Result<()> {
+        let version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let changed = manual || self.version != Some(version);
+        let v = &mut self.view;
+        let running = v.end == End::Running;
+        v.readonly = !running && db::owner(db, self.stale)?.is_some();
+        let data = self.data.as_mut().unwrap();
+        let budget = if running && v.stopping.is_empty() {
+            v.remaining
+        } else {
+            Some(0)
+        };
+        data.refresh(db, budget, changed)?;
+        if changed {
+            v.summary = data.summary.clone();
+            for s in [
+                Status::Pending,
+                Status::Done,
+                Status::Failed,
+                Status::Skipped,
+            ] {
+                v.recent.insert(s, data.page(db, s, true, 0, None, 3)?);
+            }
+        }
+        if changed || resized {
+            if v.contains(Screen::List) {
+                let sel = v.page.selected;
+                let id = v.row().map(|r| r.id);
+                self.load(db, sel, id, true)?;
+            }
+            self.version = Some(version);
+        }
+        let v = &mut self.view;
+        if v.confirm.as_ref().is_some_and(|c| {
+            v.readonly
+                || !v.stopping.is_empty()
+                || match c.action {
+                    Action::Continue => !v.can_continue(),
+                    Action::Change(id, _) => v.row().is_none_or(|r| r.id != id),
+                }
+        }) {
+            v.confirm = None;
+            self.discard = true;
+            self.message("状态或执行权已变化，确认已取消".into())
+        }
+        self.previews(manual);
+        Ok(())
+    }
+    fn previews(&mut self, manual: bool) {
+        let v = &mut self.view;
+        let data = self.data.as_mut().unwrap();
+        let rows = match v.screen {
+            Screen::Overview => {
+                let limit = v.visible_lines(Panel::Recent(Status::Pending))
+                    / if v.width < 50 { 2 } else { 1 };
+                let rows = &mut v.recent.entry(Status::Pending).or_default().rows;
+                let n = limit.min(rows.len());
+                &mut rows[..n]
+            }
+            Screen::List if v.status == Status::Pending => &mut v.page.rows[..],
+            Screen::Item if v.status == Status::Pending => {
+                let index = v.page.selected.saturating_sub(v.page.offset);
+                v.page.rows.get_mut(index..=index).unwrap_or_default()
+            }
+            _ => &mut [],
+        };
+        data.verify(rows, manual);
+    }
+    fn background(&mut self) {
+        if self
+            .feedback_at
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(3))
+        {
+            self.view.feedback = None
+        }
+        if let Some(rx) = &self.pending {
+            if let Ok(res) = rx.try_recv() {
+                self.pending = None;
+                self.message(match res {
+                    Ok(msg) => format!("✓ {msg}"),
+                    Err(e) => format!("✗ {e}"),
+                })
+            }
+        }
+        let v = &mut self.view;
+        if let Some((path, _)) = v.path() {
+            let same = self.probe.as_ref().is_some_and(|(p, _, _)| p == path);
+            // At most one filesystem probe is in flight, including on disconnected drives.
+            let mut waiting = false;
+            if let Some((_, rx, _)) = &self.probe {
+                match rx.try_recv() {
+                    Ok(exists) if same => v.exists = exists,
+                    Err(mpsc::TryRecvError::Empty) => waiting = true,
+                    _ => {}
+                }
+            }
+            if !same {
+                v.exists = false
+            }
+            let due = self
+                .probe
+                .as_ref()
+                .is_none_or(|(_, _, t)| t.elapsed().as_secs() >= 2);
+            if !waiting && (!same || due) {
+                let path = v.path().unwrap().0.to_owned();
+                let file = std::path::PathBuf::from(&path);
+                let (tx, rx) = mpsc::channel();
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _ = tx.send(file.is_file());
+                });
+                self.probe = Some((path, rx, Instant::now()));
+            }
+        }
+        let limit = render::log_size(v.width, v.height);
+        let live_limit = match v.screen {
+            Screen::Overview => v.visible_lines(Panel::Live),
+            Screen::Detail(Panel::Live) => limit,
+            _ => 0,
+        };
+        if let Some(t) = &self.tracker {
+            let t = t.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = &mut v.current {
+                if c.row.finish.is_none() || c.row.progress.pct < 100. {
+                    c.row.progress = t.state.clone();
+                }
+                if v.status == Status::Running {
+                    if let Some(r) = v
+                        .page
+                        .rows
+                        .iter_mut()
+                        .find(|r| r.id == c.row.id && r.start == c.row.start)
+                    {
+                        r.progress = t.state.clone()
+                    }
+                }
+            }
+            if live_limit > 0 {
+                v.evicted = t.evicted();
+                let lines = t.lines(v.live_anchor, live_limit);
+                if lines.expired {
+                    v.live_anchor = Some(lines.first);
+                }
+                if !v.following {
+                    v.added += lines.total.saturating_sub(v.live.total)
+                }
+                v.live = lines;
+            }
+        }
+        if v.screen == Screen::Disk {
+            if let Some(r) = &mut self.reader {
+                match r.page(v.disk_anchor, limit) {
+                    Ok(Some(lines)) => v.disk = lines,
+                    Err(e) => v.disk_error = Some(e),
+                    _ => {}
+                }
+            }
+        } else if !v.contains(Screen::Disk) {
+            self.reader = None
+        }
+    }
+    fn desktop(&mut self, task: impl FnOnce() -> Result<String> + Send + 'static) -> Result<()> {
+        anyhow::ensure!(self.pending.is_none(), "上个操作仍在执行");
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(task());
+        })?;
+        self.pending = Some(rx);
+        Ok(())
+    }
+    fn apply(&mut self, db: &mut Connection, intent: Intent) -> Result<bool> {
+        match intent {
+            Intent::None => {}
+            Intent::Load(i, id) => self.load(db, i, id, false)?,
+            Intent::Select(i) => {
+                let page = &mut self.view.page;
+                if (page.offset..page.offset + page.rows.len()).contains(&i) {
+                    page.selected = i;
+                    self.selected();
+                } else {
+                    self.load(db, i, None, false)?
+                }
+            }
+            Intent::Quit => return Ok(true),
+            Intent::Refresh => self.refresh(db, true, false)?,
+            Intent::Copy(s, label) => self.desktop(move || desktop::copy(&s, label))?,
+            Intent::Locate(s) => self.desktop(move || desktop::locate(&s))?,
+            Intent::Read => {
+                if let Some(r) = self.view.row() {
+                    if r.error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("无法写入日志"))
+                    {
+                        self.reader = None;
+                        self.view.disk_error = Some("本次未创建日志".into())
+                    } else {
+                        let segment = self
+                            .failures
+                            .get(&r.id)
+                            .filter(|f| f.start == r.start && f.finish == r.finish)
+                            .and_then(|f| f.segment.clone());
+                        self.reader =
+                            Some(history::Reader::new(r.id, r.attempts, r.start, segment));
+                    }
+                }
+            }
+            Intent::Submit(action) => {
+                self.version = None;
+                db.busy_timeout(Duration::from_millis(40))?;
+                let result = match action {
+                    Action::Continue => db::resume(db, self.stale),
+                    Action::Change(id, status) => {
+                        if let Some(row) = self
+                            .view
+                            .row()
+                            .filter(|r| r.id == id && self.view.status == status)
+                        {
+                            db::change(db, row, status, self.view.end == End::Running, self.stale)
+                        } else {
+                            Err(anyhow::anyhow!("任务状态已变化，已刷新"))
+                        }
+                    }
+                };
+                db.busy_timeout(Duration::from_secs(8))?;
+                result?;
+                match action {
+                    Action::Continue => {
+                        self.view.end = End::Running;
+                        self.view.current = None;
+                        self.tracker = None;
+                        self.view.focus = Panel::File;
+                        self.view.screen = Screen::Overview;
+                        self.view.stack.clear();
+                        self.last = None;
+                        return Ok(true);
+                    }
+                    Action::Change(id, status) => {
+                        let skip = status == Status::Pending;
+                        self.committed(
+                            db,
+                            id,
+                            if skip {
+                                Status::Skipped
+                            } else {
+                                Status::Pending
+                            },
+                            None,
+                        )?;
+                        self.refresh(db, true, false)?;
+                        self.discard = false;
+                        self.message(format!(
+                            "✓ #{id} {}",
+                            if skip {
+                                "已跳过"
+                            } else {
+                                "已重新入队，已加入待处理"
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+        self.previews(false);
+        Ok(false)
+    }
+
+    pub fn tick(
+        &mut self,
+        db: &mut Connection,
+        remaining: Option<u32>,
+        stop: &str,
+        progress: Option<(i64, &Progress)>,
+    ) -> Result<bool> {
+        if self.terminal.is_none() {
+            if let Some((id, p)) = progress {
+                if self.last.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+                    println!(
+                        "#{id} {:.1}%  {}  {}",
+                        p.pct,
+                        p.stage.as_deref().unwrap_or("启动中"),
+                        clean(&p.last)
+                    );
+                    self.last = Some(Instant::now());
+                }
+            }
+            return Ok(false);
+        }
+        self.view.remaining = remaining;
+        if self.view.stopping != stop && (self.view.stopping.is_empty() || stop == "now") {
+            self.version = None;
+            self.last = None;
+            self.view.stopping = stop.into();
+        }
+        self.events(db)
+    }
+
+    // On Windows a held key may produce multiple Press events before its Release.
+    fn accept_key(&mut self, key: KeyEvent) -> bool {
+        let code = match key.code {
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('\u{3}')
+            }
+            KeyCode::Char(c @ ('q' | 'Q' | 's' | 'u' | 'c' | 'C')) => {
+                KeyCode::Char(c.to_ascii_lowercase())
+            }
+            KeyCode::Enter | KeyCode::Esc => key.code,
+            _ => return key.kind != KeyEventKind::Release,
+        };
+        match key.kind {
+            KeyEventKind::Press => self.held.insert(code),
+            KeyEventKind::Release => {
+                self.held.remove(&code);
+                if matches!(code, KeyCode::Char('c' | '\u{3}')) {
+                    self.held.remove(&KeyCode::Char('c'));
+                    self.held.remove(&KeyCode::Char('\u{3}'));
+                }
+                false
+            }
+            KeyEventKind::Repeat => false,
+        }
+    }
+    fn events(&mut self, db: &mut Connection) -> Result<bool> {
+        let running = self.view.end == End::Running;
+        let mut keys = Vec::new();
+        let mut resized = false;
+        for _ in 0..32 {
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
+            match event::read()? {
+                Event::Resize(..) => resized = true,
+                Event::Key(k) if self.accept_key(k) => {
+                    if k.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(k.code, KeyCode::Char('c' | 'C'))
+                    {
+                        if k.kind == KeyEventKind::Press {
+                            INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+                        }
+                    } else {
+                        keys.push(k)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            if !running {
+                return Ok(true);
+            }
+            self.view.confirm = None;
+            if self.view.stopping != "now" {
+                self.version = None;
+                self.last = None;
+            }
+            self.view.stopping = "now".into();
+            keys.clear();
+        }
+        if !resized
+            && !self.discard
+            && keys.is_empty()
+            && self
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return Ok(false);
+        }
+        let (w, h) = crossterm::terminal::size()?;
+        resized |= (self.view.width, self.view.height) != (w as usize, h as usize);
+        self.view.width = w as usize;
+        self.view.height = h as usize;
+        if running
+            && self.view.stopping.is_empty()
+            && (!keys.is_empty() || self.view.confirm.is_some())
+        {
+            self.view.stopping = db::get(db, "stop_flag")?;
+            if !self.view.stopping.is_empty() {
+                self.version = None;
+            }
+        }
+        self.view.now = db::now();
+        let modal_before_refresh = self.discard || self.view.confirm.is_some();
+        self.refresh(db, false, resized)?;
+        if self.discard {
+            if modal_before_refresh
+                || !matches!(keys.first().map(|k| k.code), Some(KeyCode::Char('q' | 'Q')))
+            {
+                keys.clear();
+            }
+            self.discard = event::poll(Duration::ZERO)?;
+        }
+        let mut quit = false;
+        for k in keys {
+            let modal = self.view.confirm.is_some();
+            let intent = self.view.key(k);
+            let continuing = intent == Intent::Submit(Action::Continue);
+            match self.apply(db, intent) {
+                Ok(true) if continuing => {
+                    self.discard = event::poll(Duration::ZERO).unwrap_or(true);
+                    return Ok(true);
+                }
+                Ok(true) => {
+                    quit = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.message(format!("✗ {err}"));
+                    self.refresh(db, false, resized)?;
+                }
+            }
+            if self.discard || modal && self.view.confirm.is_none() {
+                self.discard = event::poll(Duration::ZERO)?;
+                break;
+            }
+        }
+        self.background();
+        self.terminal
+            .as_mut()
+            .unwrap()
+            .draw(|f| self.view.draw(f))?;
+        self.last = Some(Instant::now());
+        Ok(quit)
+    }
+    // true means the new round already owns the lock.
+    pub fn finish(
+        &mut self,
+        db: &mut Connection,
+        end: End,
+        remaining: Option<u32>,
+        done: u32,
+    ) -> Result<bool> {
+        if self.terminal.is_none() {
+            return Ok(false);
+        }
+        self.last = None;
+        self.version = None;
+        self.view.end = end;
+        self.view.remaining = remaining;
+        self.view.stopping.clear();
+        if self.view.confirm.take().is_some() {
+            self.discard = true;
+            self.message("处理已结束，确认已取消".into())
+        }
+        if !matches!(self.view.focus, Panel::Recent(_) | Panel::State(_)) {
+            self.view.focus = if done > 0 {
+                Panel::Recent(Status::Done)
+            } else {
+                Panel::Queue
+            };
+        }
+        loop {
+            if self.events(db)? {
+                return Ok(self.view.end == End::Running);
+            }
+            event::poll(Duration::from_millis(200))?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Status::*;
+
+    fn fixture() -> Result<(Dashboard, Connection)> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch("INSERT INTO jobs(id,src_key,src_path,status) VALUES(1,'a','a','failed'),(2,'b','b','failed'),(3,'c','c','pending');")?;
+        let cfg = serde_json::from_str(include_str!("../../defaults.json"))?;
+        let mut app = Dashboard::new(&cfg, None);
+        app.data = Some(Data::new(&cfg));
+        app.view.width = 80;
+        app.view.height = 24;
+        app.refresh(&db, true, false)?;
+        Ok((app, db))
+    }
+
+    #[test]
+    fn selection_and_stale_event_batch() -> Result<()> {
+        let (mut app, mut db) = fixture()?;
+        app.view.status = Failed;
+        app.view.screen = Screen::List;
+        app.load(&db, 0, None, false)?;
+        let previous = app.view.row().unwrap().clone();
+        db.execute("UPDATE jobs SET attempts=attempts+1 WHERE id=1", [])?;
+        assert!(db::change(&mut db, &previous, Failed, false, 60.).is_err());
+        db.execute("UPDATE jobs SET status='pending' WHERE id=1", [])?;
+        app.refresh(&db, true, false)?;
+        assert_eq!(app.view.row().unwrap().id, 2);
+        assert!(app.discard, "old row's keys must not reach its neighbour");
+        Ok(())
+    }
+    #[test]
+    fn moving_inside_cached_page_needs_no_sql() -> Result<()> {
+        let (mut app, mut db) = fixture()?;
+        app.view.status = Failed;
+        app.view.screen = Screen::List;
+        app.load(&db, 0, None, false)?;
+        // The cached rows are the only possible source until the next refresh.
+        db.execute("DROP TABLE jobs", [])?;
+        app.apply(&mut db, Intent::Select(1))?;
+        assert_eq!(app.view.row().unwrap().id, 2);
+        assert_eq!(app.view.selection[&(Failed, false)], (1, 2));
+        Ok(())
+    }
+    #[test]
+    fn stop_hides_session_preview_only() -> Result<()> {
+        for stop in ["graceful", "now"] {
+            let (mut app, db) = fixture()?;
+            app.view.status = Pending;
+            app.view.session = true;
+            app.view.screen = Screen::List;
+            app.load(&db, 0, None, false)?;
+            assert_eq!(app.view.page.total, 1);
+            app.view.stopping = stop.into();
+            app.version = None;
+            app.refresh(&db, false, false)?;
+            assert_eq!(app.view.page.total, 0);
+            assert!(app.view.recent[&Pending].rows.is_empty());
+            assert_eq!(app.view.summary.pending, 1);
+        }
+        Ok(())
+    }
+}

@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use regex::Regex;
@@ -91,9 +91,50 @@ pub struct Tracker {
     pub state: Progress,
     started: Option<Instant>,
     timings: BTreeMap<String, f64>,
+    recent: VecDeque<Arc<str>>,
+    bytes: usize,
+    total: usize,
+    pub truncated: bool,
 }
 
+#[derive(Clone, Default, Debug)]
+pub struct Lines {
+    pub first: usize,
+    pub total: usize,
+    pub rows: Vec<Arc<str>>,
+    pub expired: bool,
+}
+
+const MAX_LINES: usize = 2000;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+
 impl Tracker {
+    pub fn evicted(&self) -> bool {
+        self.total > self.recent.len()
+    }
+
+    /// 行号从 0 开始，淘汰旧行时不改变其余行的编号。
+    pub fn lines(&self, anchor: Option<usize>, limit: usize) -> Lines {
+        let oldest = self.total - self.recent.len();
+        let tail = self.total.saturating_sub(limit).max(oldest);
+        let first = anchor
+            .unwrap_or(tail)
+            .max(oldest)
+            .min(self.total.saturating_sub(1));
+        Lines {
+            first,
+            total: self.total,
+            rows: self
+                .recent
+                .iter()
+                .skip(first - oldest)
+                .take(limit)
+                .cloned()
+                .collect(),
+            expired: anchor.is_some_and(|line| line < oldest),
+        }
+    }
+
     pub fn new(db: &Connection) -> rusqlite::Result<Self> {
         let mut tracker = Self::default();
         let mut stmt = db.prepare(
@@ -152,12 +193,27 @@ impl Tracker {
         (!self.timings.is_empty()).then(|| serde_json::json!(self.timings).to_string())
     }
 
-    fn observe(&mut self, line: &str) {
+    fn observe(&mut self, line: &str, continuation: bool) {
         if line.is_empty() {
             return;
         }
-        let start = line.char_indices().rev().nth(199).map_or(0, |p| p.0);
-        self.state.last = line[start..].into();
+        self.bytes += line.len();
+        self.total += 1;
+        self.recent.push_back(line.into());
+        while self.recent.len() > MAX_LINES || self.bytes > MAX_BYTES {
+            self.bytes -= self.recent.pop_front().unwrap().len();
+        }
+        // 超长逻辑行会被分段展示，错误摘要仍保留整行末尾 200 个字符。
+        let suffix;
+        let last = if continuation && line.chars().take(200).count() < 200 {
+            suffix = format!("{}{line}", self.state.last);
+            &suffix
+        } else {
+            line
+        };
+        let start = last.char_indices().rev().nth(199).map_or(0, |p| p.0);
+        self.truncated = continuation || start != 0;
+        self.state.last = last[start..].into();
         let Some((stage, pct)) = parse(line) else {
             return;
         };
@@ -191,31 +247,59 @@ impl Tracker {
     }
 }
 
-/// 原始字节直接写日志。只缓存一行，兼容 tqdm 的裸 CR 和跨块 UTF-8。
+/// 实时和历史共用行边界。超长行分片时保留 UTF-8 续字节，偏移量指向原始文件。
+#[derive(Default)]
+pub(crate) struct Splitter {
+    line: Vec<u8>,
+    offset: u64,
+    continuation: bool,
+}
+
+impl Splitter {
+    pub fn feed(&mut self, chunk: &[u8], mut emit: impl FnMut(u64, &[u8], bool)) {
+        for &byte in chunk {
+            let newline = matches!(byte, b'\r' | b'\n');
+            if newline
+                || (self.line.len() >= 65536 && (byte & 0xc0 != 0x80 || self.line.len() >= 65540))
+            {
+                self.flush(&mut emit);
+                self.continuation = !newline;
+            }
+            if !newline {
+                self.line.push(byte);
+            }
+            self.offset += 1;
+        }
+        if chunk.is_empty() {
+            self.flush(&mut emit);
+        }
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(u64, &[u8], bool)) {
+        if !self.line.is_empty() {
+            emit(
+                self.offset - self.line.len() as u64,
+                &self.line,
+                self.continuation,
+            );
+            self.line.clear();
+        }
+    }
+}
+
+/// 原始字节直接写日志。清理、写入和读取时均不持有进度锁。
 pub fn pump(mut pipe: impl Read, mut log: impl Write, tracker: &Mutex<Tracker>) -> io::Result<()> {
     let mut chunk = [0; 16384];
-    let mut line = Vec::new();
-    let feed = |bytes: &[u8]| {
-        if !bytes.is_empty() {
-            let text = clean(&String::from_utf8_lossy(bytes));
-            tracker.lock().unwrap().observe(text.trim());
-        }
-    };
+    let mut splitter = Splitter::default();
     loop {
         let n = pipe.read(&mut chunk)?;
-        if n == 0 {
-            feed(&line);
-            return log.flush();
-        }
         log.write_all(&chunk[..n])?;
-        for &b in &chunk[..n] {
-            if b == b'\r' || b == b'\n' || line.len() >= 65536 {
-                feed(&line);
-                line.clear();
-            }
-            if b != b'\r' && b != b'\n' {
-                line.push(b);
-            }
+        splitter.feed(&chunk[..n], |_, bytes, continuation| {
+            let text = clean(&String::from_utf8_lossy(bytes));
+            tracker.lock().unwrap().observe(text.trim(), continuation);
+        });
+        if n == 0 {
+            return log.flush();
         }
     }
 }
@@ -280,7 +364,7 @@ mod tests {
             )?;
         }
         let mut t = Tracker::new(&db)?;
-        t.observe("LTX 3/4 denoise: 50%|");
+        t.observe("LTX 3/4 denoise: 50%|", false);
         assert!((t.state.pct - 55.).abs() < 0.001);
         Ok(())
     }
@@ -303,7 +387,7 @@ mod tests {
             ("LTX 3/4 denoise: 0%|#| 50/100", 49.5),
             ("LTX 3/4 denoise: 40%|", 49.5),
         ] {
-            tracker.observe(line);
+            tracker.observe(line, false);
             assert!((tracker.state.pct - expected).abs() < 1e-6);
         }
         let raw =
@@ -313,5 +397,56 @@ mod tests {
         pump(&raw[..], &mut log, &state).unwrap();
         assert_eq!(log, raw);
         assert!((state.lock().unwrap().state.pct - 19.1699).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    #[test]
+    fn bounded_and_anchored() -> io::Result<()> {
+        let raw = format!(
+            "一\r二\r\n\x1b[32m三\n{}中文\n标记{}",
+            "x".repeat(65535),
+            "结".repeat(300)
+        );
+        let t = Mutex::new(Tracker::default());
+        let mut saved = vec![];
+        pump(raw.as_bytes(), &mut saved, &t)?;
+        assert_eq!(saved, raw.as_bytes());
+        let mut t = t.into_inner().unwrap();
+        let lines = t.lines(Some(0), 20);
+        assert_eq!(
+            lines.rows[..3]
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>(),
+            ["一", "二", "三"]
+        );
+        assert!(lines
+            .rows
+            .iter()
+            .map(|s| s.as_ref())
+            .collect::<String>()
+            .contains("中文"));
+        assert!(t.truncated);
+        assert_eq!(t.state.last, "结".repeat(200));
+        for i in 0..3000 {
+            t.observe(&format!("row {i}"), false)
+        }
+        let page = t.lines(Some(0), 2);
+        assert!(page.expired);
+        assert_eq!(&*page.rows[0], "row 1000");
+        let fixed = t.total - 20;
+        assert_eq!(t.lines(Some(fixed), 39).first, fixed);
+        assert!(Arc::ptr_eq(&page.rows[0], &t.recent[0]));
+        let anchor = t.lines(Some(page.first + 4), 5);
+        t.observe("new", false);
+        assert_eq!(anchor.rows, t.lines(Some(anchor.first), 5).rows);
+        for _ in 0..50 {
+            t.observe(&"a".repeat(65536), false)
+        }
+        assert!(t.bytes <= MAX_BYTES && t.recent.len() <= MAX_LINES);
+        Ok(())
     }
 }

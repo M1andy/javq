@@ -1,0 +1,415 @@
+use super::*;
+use crate::config::{command_line, Config};
+use chrono::{Local, TimeZone};
+use ratatui::{
+    backend::TestBackend,
+    style::{Color, Modifier},
+    Terminal,
+};
+use KeyCode::{Char, Enter, Esc, Tab};
+use Status::*;
+
+fn row(id: i64) -> Row {
+    let src = format!(r"D:\Video\DASS-{}\DASS-{}-C.mp4", id + 22, id + 22);
+    let path = format!(r"D:\Video\DASS-{}\DASS-{} - restored.mp4", id + 22, id + 22);
+    Row {
+        id,
+        src,
+        out: Some(path.clone()),
+        preview: Some(path),
+        size: Some(6_800_000_000),
+        attempts: 1,
+        error: Some("退出码 7  输入流读取失败，请检查文件完整性。".into()),
+        code: Some(7),
+        ..Default::default()
+    }
+}
+fn page(ids: &[i64]) -> Page {
+    Page {
+        rows: ids.iter().copied().map(row).collect(),
+        total: ids.len(),
+        ..Default::default()
+    }
+}
+fn fixture() -> View {
+    let mut cfg: Config = serde_json::from_str(include_str!("../../defaults.json")).unwrap();
+    cfg.jasna.exe = r"D:\Jasna\jasna.exe".into();
+    let mut row = row(101);
+    let start = Local
+        .with_ymd_and_hms(2026, 12, 18, 0, 35, 25)
+        .unwrap()
+        .timestamp() as f64;
+    row.start = Some(start);
+    row.progress = Progress {
+        pct: 40.,
+        stage: Some("LTX 3/4 denoise".into()),
+        stage_pct: 32.,
+        last: String::new(),
+    };
+    let args = cfg.command(row.src.as_ref(), row.out.as_ref().unwrap().as_ref());
+    let command = command_line(&args);
+    let recent = HashMap::from([
+        (Pending, page(&[102, 103, 104])),
+        (Done, page(&[100, 99])),
+        (Failed, page(&[97])),
+        (Skipped, page(&[91])),
+    ]);
+    View {
+        width: 120,
+        height: 44,
+        now: start + 7200.,
+        current: Some(Current { row, args, command }),
+        summary: Summary {
+            pending: 23,
+            running: 1,
+            done: 92,
+            failed: 2,
+            skipped: 2,
+            max_id: 124,
+            ..Default::default()
+        },
+        recent,
+        following: true,
+        live: Lines {
+            first: 0,
+            total: 2,
+            rows: vec![
+                "LTX 3/4 denoise:  31% | 310 / 1000".into(),
+                "LTX 3/4 denoise:  32% | 320 / 1000".into(),
+            ],
+            expired: false,
+        },
+        ..Default::default()
+    }
+}
+fn press(v: &mut View, k: KeyCode) -> Intent {
+    v.key(KeyEvent::new(k, KeyModifiers::NONE))
+}
+
+fn frame(v: &mut View, w: u16, h: u16, name: &str) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let frame = terminal.draw(|f| v.draw(f)).unwrap();
+    let cells = &frame.buffer.content;
+    if v.mono {
+        assert!(cells
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset))
+    }
+    if !name.is_empty() && std::env::var_os("JAVQ_CAPTURE").is_some() {
+        let rgb = |color| match color {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => String::new(),
+        };
+        let rows = cells
+            .chunks(w as usize)
+            .map(|r| {
+                r.iter()
+                    .map(|c| {
+                        (
+                            c.symbol(),
+                            rgb(c.fg),
+                            rgb(c.bg),
+                            c.modifier.contains(Modifier::BOLD),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(
+            format!("target/{name}.json"),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+    }
+    cells
+        .chunks(w as usize)
+        .map(|r| {
+            r.iter()
+                .map(|c| c.symbol())
+                .filter(|s| *s != " ")
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+#[test]
+fn dashboard_buffers() {
+    let mut v = fixture();
+    for (w, h) in [(120, 44), (80, 24), (79, 24), (26, 8), (1, 1)] {
+        let text = frame(&mut v, w, h, "");
+        if w >= 79 {
+            for needle in [
+                "96/120",
+                "80.0%",
+                "40.0%",
+                "DASS-123",
+                "6.8GB",
+                "02:00:00",
+                "03:00:00",
+                "05:35:25",
+                "处理次数1",
+            ] {
+                assert!(text.contains(needle), "{needle}\n{text}");
+            }
+        }
+        for p in v.panels() {
+            v.focus = p;
+            let text = frame(&mut v, w, h, "");
+            if w >= 26 {
+                assert_eq!(text.matches('▶').count(), 1, "{p:?}\n{text}")
+            }
+        }
+        v.focus = Panel::File;
+    }
+    for p in [Panel::Progress, Panel::Input, Panel::Output, Panel::Command] {
+        press(&mut v, Char('j'));
+        assert_eq!(v.focus, p);
+    }
+    press(&mut v, Enter);
+    press(&mut v, Char('l'));
+    press(&mut v, Char('l'));
+    let c = v.current.as_ref().unwrap();
+    assert_eq!(c.args.len(), 38);
+    let (src, command) = (c.row.src.clone(), c.command.clone());
+    assert_eq!(press(&mut v, Char('y')), Intent::Copy(src, "参数"));
+    assert_eq!(press(&mut v, Char('Y')), Intent::Copy(command, "完整命令"));
+    press(&mut v, Esc);
+    assert!(frame(&mut v, 120, 44, "wide").contains("3/38"));
+    v.mono = true;
+    assert!(frame(&mut v, 120, 44, "mono").contains("[D:"));
+    v.mono = false;
+    v.screen = Screen::Item;
+    v.status = Failed;
+    v.page = page(&[97]);
+    assert!(frame(&mut v, 80, 24, "narrow").contains("失败原因"));
+    v.end = End::Finished;
+    v.screen = Screen::Overview;
+    v.focus = Panel::Recent(Done);
+    v.summary.running = 0;
+    v.summary.done = 116;
+    v.summary.pending = 0;
+    v.recent.insert(Pending, Page::default());
+    v.recent.insert(Done, page(&[124, 123, 122]));
+    assert!(frame(&mut v, 100, 26, "finished").contains("处理结束"));
+}
+#[test]
+fn dialogs_and_keys() {
+    let mut v = fixture();
+    v.screen = Screen::List;
+    v.page = page(&[97]);
+    v.status = Failed;
+    for (s, key) in [(Pending, 's'), (Skipped, 'u'), (Failed, 'u')] {
+        v.status = s;
+        for k in [Esc, Char('q'), Char('Q'), Enter] {
+            press(&mut v, Char(key));
+            assert!(!v.confirm.as_ref().unwrap().yes);
+            assert!(v.hints().iter().all(|h| !h.right));
+            if k != Enter {
+                press(&mut v, Char('l'));
+            }
+            assert_eq!(press(&mut v, k), Intent::None);
+            assert!(v.confirm.is_none());
+        }
+        press(&mut v, Char(key));
+        press(&mut v, Char('l'));
+        assert_eq!(press(&mut v, Enter), Intent::Submit(Action::Change(97, s)));
+        v.readonly = true;
+        press(&mut v, Char(key));
+        assert!(v.confirm.is_none());
+        v.readonly = false;
+    }
+    v.end = End::Limit;
+    assert!(!v.can_continue());
+    v.end = End::Finished;
+    assert!(v.can_continue());
+    press(&mut v, Char('c'));
+    press(&mut v, Char('l'));
+    assert_eq!(press(&mut v, Char('q')), Intent::None);
+    assert_eq!(press(&mut v, Char('q')), Intent::Quit);
+}
+#[test]
+fn fields_and_scrolling() {
+    let mut v = fixture();
+    press(&mut v, Char('d'));
+    assert_eq!(v.path().unwrap().1, "输入路径");
+    press(&mut v, Tab);
+    assert_eq!(v.path().unwrap().1, "输出路径");
+    press(&mut v, Tab);
+    let args = vec![
+        "a".into(),
+        "".into(),
+        "\"中文 空格\\".into(),
+        "长".repeat(800) + "--end",
+    ];
+    v.current.as_mut().unwrap().args = args.clone();
+    for arg in args {
+        assert_eq!(press(&mut v, Char('y')), Intent::Copy(arg, "参数"));
+        press(&mut v, Char('l'));
+    }
+    press(&mut v, Enter);
+    frame(&mut v, 26, 8, "");
+    press(&mut v, Char('G'));
+    assert!(frame(&mut v, 26, 8, "").contains("--end"));
+    press(&mut v, Esc);
+    press(&mut v, Char('g'));
+    press(&mut v, Char('g'));
+    assert_eq!(v.arg, 0);
+    v.screen = Screen::Detail(Panel::Live);
+    v.live.first = 12;
+    v.live.total = 14;
+    press(&mut v, Char('k'));
+    assert_eq!(v.live_anchor, Some(11));
+    press(&mut v, Char('G'));
+    assert!(v.following && v.live_anchor.is_none());
+}
+
+#[test]
+fn extension_and_contextual_help() {
+    let mut v = fixture();
+    let panel = Panel::ReadOnly("附加信息", "只读示例");
+    v.extra = Some(panel);
+    press(&mut v, Char('j'));
+    press(&mut v, Char('j'));
+    assert_eq!(v.focus, panel);
+    assert!(frame(&mut v, 80, 24, "").contains("查看详情"));
+    press(&mut v, Char('?'));
+    assert!(frame(&mut v, 80, 24, "").contains("查看详情"));
+    press(&mut v, Esc);
+    press(&mut v, Enter);
+    assert!(frame(&mut v, 80, 24, "").contains("只读示例"));
+    press(&mut v, Esc);
+    assert_eq!(v.focus, panel);
+    press(&mut v, Char('j'));
+    assert_eq!(v.focus, Panel::Input);
+}
+#[test]
+fn formatting_alignment_and_footer() {
+    let mut v = fixture();
+    v.summary.max_id = 10000;
+    for (s, id) in [(Pending, 9), (Done, 10000), (Failed, 100), (Skipped, 99)] {
+        let mut p = page(&[id]);
+        if id == 99 {
+            p.rows[0].src = "特别长的中文标题和附加说明.mp4".into()
+        }
+        v.recent.insert(s, p);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(120, 44)).unwrap();
+    let view = terminal.draw(|f| v.draw(f)).unwrap();
+    let coords = view
+        .buffer
+        .content
+        .chunks(120)
+        .filter(|line| {
+            line.iter().any(|c| c.symbol() == "序")
+                && line.iter().filter(|c| c.symbol() == "│").count() >= 4
+        })
+        .map(|line| {
+            line.iter()
+                .enumerate()
+                .filter_map(|(i, c)| (c.symbol() == "│").then_some(i))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(coords.len(), 4);
+    assert!(coords.windows(2).all(|w| w[0] == w[1]));
+    for w in [120, 80, 79, 26] {
+        for mono in [false, true] {
+            v.mono = mono;
+            v.end = End::Running;
+            for state in ["", "graceful", "now"] {
+                v.stopping = state.into();
+                let text = frame(&mut v, w, 24, "");
+                let footer = text.lines().last().unwrap();
+                assert!(footer.contains("Ctrl+C"));
+                if mono {
+                    assert!(footer.contains("[Ctrl+C]"))
+                }
+            }
+            v.stopping.clear();
+            v.end = End::Finished;
+            v.readonly = true;
+            let text = frame(&mut v, w, 24, "");
+            assert!(text.lines().last().unwrap().contains("退出"));
+            v.readonly = false;
+        }
+    }
+}
+
+#[test]
+fn copy_and_locate_are_bound_to_the_visible_field() {
+    let mut v = fixture();
+    v.screen = Screen::List;
+    v.page = page(&[102]);
+    v.status = Pending;
+    v.page.rows[0].src = r"D:\中文 目录\a & b.mp4".into();
+    let input = v.page.rows[0].src.clone();
+    let preview = v.page.rows[0].preview.take().unwrap();
+    assert_eq!(
+        press(&mut v, Char('y')),
+        Intent::Copy(input.clone(), "输入路径")
+    );
+    assert_eq!(press(&mut v, Char('o')), Intent::Locate(input));
+    v.session = true;
+    assert_eq!(press(&mut v, Char('y')), Intent::None);
+    assert_eq!(press(&mut v, Char('o')), Intent::None);
+    v.page.rows[0].preview = Some(preview.clone());
+    assert_eq!(
+        press(&mut v, Char('y')),
+        Intent::Copy(preview.clone(), "预计输出路径")
+    );
+    assert_eq!(press(&mut v, Char('o')), Intent::Locate(preview));
+}
+
+#[test]
+fn page_keys_return_targets_and_viewport() {
+    let mut v = fixture();
+    v.width = 80;
+    v.height = 24;
+    assert_eq!(v.visible_lines(Panel::Recent(Pending)), 0);
+    press(&mut v, KeyCode::Home);
+    for _ in 0..6 {
+        press(&mut v, KeyCode::PageDown);
+    }
+    assert_eq!(v.focus, Panel::Recent(Skipped));
+    assert!(v.visible_lines(Panel::Recent(Pending)) > 0);
+    for _ in 0..6 {
+        press(&mut v, KeyCode::PageUp);
+    }
+    assert_eq!(v.focus, Panel::Queue);
+    press(&mut v, Enter);
+    press(&mut v, Char('2'));
+    v.page = page(&[101]);
+    press(&mut v, Tab);
+    assert_eq!(v.field, Field::Output);
+    press(&mut v, Char('d'));
+    assert_eq!(v.field, Field::Input);
+    press(&mut v, Esc);
+    assert_eq!(v.field, Field::Output);
+    assert_eq!(v.path().unwrap().1, "输出路径");
+    press(&mut v, Esc);
+    press(&mut v, Esc);
+    assert_eq!(v.screen, Screen::Detail(Panel::Queue));
+}
+
+#[test]
+fn compact_confirmation_and_hidden_submit() {
+    let mut v = fixture();
+    v.screen = Screen::List;
+    v.status = Failed;
+    v.page = page(&[97]);
+    v.page.rows[0].src = "路径".repeat(120) + "\\X-001.mp4";
+    v.width = 26;
+    v.height = 8;
+    press(&mut v, Char('u'));
+    press(&mut v, Char('l'));
+    let text = frame(&mut v, 26, 8, "");
+    for needle in ["#97", "失败", "h/l", "Enter", "Esc"] {
+        assert!(text.contains(needle), "{text}")
+    }
+    v.width = 10;
+    v.height = 4;
+    assert_eq!(press(&mut v, Enter), Intent::None);
+    assert!(v.confirm.is_some());
+    press(&mut v, Esc);
+    assert!(v.confirm.is_none());
+}
