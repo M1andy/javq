@@ -37,11 +37,17 @@ pub fn clean(s: &str) -> String {
     ANSI.replace_all(s, "").into_owned()
 }
 
-fn parse(s: &str) -> Option<(String, f64)> {
+struct Parsed {
+    stage: String,
+    pct: f64,
+    is_bar: bool,
+}
+
+fn parse(s: &str) -> Option<Parsed> {
     if !s.contains('%') || SKIP.is_match(s) {
         return None;
     }
-    let (label, pct) = if let Some(m) = TQDM.captures(s) {
+    let (label, pct, is_bar) = if let Some(m) = TQDM.captures(s) {
         let mut p = m[2].parse::<f64>().ok()?;
         if p > 100. {
             return None;
@@ -52,13 +58,13 @@ fn parse(s: &str) -> Option<(String, f64)> {
                 p = (c[1].replace(',', "").parse::<f64>().ok()? * 100. / total).min(100.);
             }
         }
-        (m.get(1)?.as_str(), p)
+        (m.get(1)?.as_str(), p, true)
     } else {
         if !HINT.is_match(s) {
             return None;
         }
         let m = PERCENT.captures(s)?;
-        (&s[..m.get(1)?.start()], m[1].parse().ok()?)
+        (&s[..m.get(1)?.start()], m[1].parse().ok()?, false)
     };
     if !(0.0..=100.).contains(&pct) {
         return None;
@@ -73,7 +79,11 @@ fn parse(s: &str) -> Option<(String, f64)> {
         .find(|n| n.eq_ignore_ascii_case(&name))
         .copied()
         .unwrap_or(if name.is_empty() { "处理中" } else { &name });
-    Some((name.chars().take(80).collect(), pct))
+    Some(Parsed {
+        stage: name.chars().take(80).collect(),
+        pct,
+        is_bar,
+    })
 }
 
 #[derive(Default, Clone)]
@@ -92,6 +102,7 @@ pub struct Tracker {
     started: Option<Instant>,
     timings: BTreeMap<String, f64>,
     recent: VecDeque<Arc<str>>,
+    tail_is_bar: bool,
     bytes: usize,
     total: usize,
     pub truncated: bool,
@@ -197,8 +208,16 @@ impl Tracker {
         if line.is_empty() {
             return;
         }
+        let parsed = parse(line);
+        let bar = parsed.as_ref().filter(|p| p.is_bar && !continuation);
+        // 只有连续的同阶段进度条复用行号，普通日志会中断覆盖。
+        if self.tail_is_bar && bar.is_some_and(|p| Some(&p.stage) == self.state.stage.as_ref()) {
+            self.bytes -= self.recent.pop_back().unwrap().len();
+        } else {
+            self.total += 1;
+        }
+        self.tail_is_bar = bar.is_some();
         self.bytes += line.len();
-        self.total += 1;
         self.recent.push_back(line.into());
         while self.recent.len() > MAX_LINES || self.bytes > MAX_BYTES {
             self.bytes -= self.recent.pop_front().unwrap().len();
@@ -214,7 +233,7 @@ impl Tracker {
         let start = last.char_indices().rev().nth(199).map_or(0, |p| p.0);
         self.truncated = continuation || start != 0;
         self.state.last = last[start..].into();
-        let Some((stage, pct)) = parse(line) else {
+        let Some(Parsed { stage, pct, .. }) = parsed else {
             return;
         };
         if self.profile.is_empty() {
@@ -380,7 +399,7 @@ mod tests {
         ] {
             assert!(parse(s).is_none());
         }
-        assert_eq!(parse("Restoring video 37%").unwrap().1, 37.);
+        assert_eq!(parse("Restoring video 37%").unwrap().pct, 37.);
         for (line, expected) in [
             ("LTX 1/4 scan: 50%|", 2.5),
             ("LTX 2/4 encode: 100%|", 16.),
@@ -403,6 +422,51 @@ mod tests {
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn live_progress_updates_in_place() -> io::Result<()> {
+        let raw = "LTX 3/4 denoise: 11%|\rLTX 3/4 denoise: 12%|";
+        let tracker = Mutex::new(Tracker::default());
+        let mut saved = vec![];
+        pump(raw.as_bytes(), &mut saved, &tracker)?;
+        assert_eq!(saved, raw.as_bytes());
+        let t = tracker.into_inner().unwrap();
+        let page = t.lines(None, 12);
+        assert_eq!(page.rows.len(), 1, "{:?}", page.rows);
+        assert!(page.rows[0].contains("12%"));
+        assert_eq!(page.total, 1);
+        assert_eq!(t.bytes, page.rows[0].len());
+        assert!(!t.evicted());
+        Ok(())
+    }
+
+    #[test]
+    fn progress_keeps_stage_changes_and_intervening_logs() -> io::Result<()> {
+        let raw = concat!(
+            "LTX 2/4 encode: 100%|\r\n",
+            "\rLTX 3/4 denoise:  11%|▉         | 1897/16880 [00:46<10:50, 23.04step/s, run 4:42:05 left]",
+            "\rLTX 3/4 denoise:  12%|█▏        | 2084/16880 [02:48<2:08:56, 1.91step/s, run 4:47:57 left]",
+            "\r\nwarning: retry\nLTX 3/4 denoise: 12%|#| 2090/16880\r",
+            "LTX 3/4 denoise: 12%|#| 2100/16880\n",
+            "Processing video 50%\nProcessing video 51%\n",
+        );
+        let tracker = Mutex::new(Tracker::default());
+        let mut saved = vec![];
+        pump(raw.as_bytes(), &mut saved, &tracker)?;
+        assert_eq!(saved, raw.as_bytes());
+        let t = tracker.into_inner().unwrap();
+        let page = t.lines(Some(0), 12);
+        assert_eq!(page.total, 6);
+        assert!(page.rows[0].contains("encode"));
+        assert!(page.rows[1].contains("2084/16880"));
+        assert_eq!(&*page.rows[2], "warning: retry");
+        assert!(page.rows[3].contains("2100/16880"));
+        assert_eq!(&*page.rows[4], "Processing video 50%");
+        assert_eq!(&*page.rows[5], "Processing video 51%");
+        assert_eq!(t.bytes, page.rows.iter().map(|r| r.len()).sum::<usize>());
+        Ok(())
+    }
+
     #[test]
     fn bounded_and_anchored() -> io::Result<()> {
         let raw = format!(

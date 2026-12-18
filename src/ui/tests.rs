@@ -74,8 +74,8 @@ fn fixture() -> View {
             first: 0,
             total: 2,
             rows: vec![
-                "LTX 3/4 denoise:  31% | 310 / 1000".into(),
-                "LTX 3/4 denoise:  32% | 320 / 1000".into(),
+                "LTX 2/4 encode: 100%|#| 1000/1000".into(),
+                "LTX 3/4 denoise:  32%|▎| 320/1000".into(),
             ],
             expired: false,
         },
@@ -132,6 +132,23 @@ fn frame(v: &mut View, w: u16, h: u16, name: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+#[test]
+fn overview_shows_only_the_latest_denoise_bar() {
+    let mut v = fixture();
+    let tracker = Mutex::new(Tracker::default());
+    let mut raw = String::from("LTX 2/4 encode: 100%|#| 16880/16880\r\n");
+    for step in [
+        1897, 1918, 1928, 1949, 1970, 1980, 2001, 2022, 2032, 2053, 2074, 2084,
+    ] {
+        raw.push_str(&format!("\rLTX 3/4 denoise:  12%|█▏        | {step}/16880"));
+    }
+    crate::progress::pump(raw.as_bytes(), io::sink(), &tracker).unwrap();
+    v.live = tracker.into_inner().unwrap().lines(None, 12);
+    let text = frame(&mut v, 109, 55, "");
+    assert_eq!(text.matches("LTX3/4denoise").count(), 1, "{text}");
+    assert!(text.contains("LTX2/4encode") && text.contains("2084/16880"));
+}
+
 #[test]
 fn dashboard_buffers() {
     let mut v = fixture();
