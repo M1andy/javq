@@ -231,6 +231,36 @@ fn overview_only_interrupt_and_contextual_shortcuts() {
 }
 
 #[test]
+fn pending_positions_and_reorder_hints() {
+    let mut v = fixture();
+    v.screen = Screen::List;
+    v.page = page(&[321, 42, 7]);
+    v.page.offset = 82;
+    v.page.selected = 83;
+    v.page.total = 114;
+    let text = frame(&mut v, 80, 24, "pending-order");
+    assert!(
+        text.contains("待处理·114") && !text.contains("84/114") && !text.contains("全库96/120"),
+        "{text}"
+    );
+    assert!(
+        text.contains("83│#321") && text.contains(">84│#42") && text.contains("85│#7"),
+        "{text}"
+    );
+    press(&mut v, Char('v'));
+    press(&mut v, Enter);
+    let text = frame(&mut v, 80, 24, "pending-move");
+    let footer = text.lines().last().unwrap();
+    assert!(
+        footer.contains("Enter确认调序") && footer.contains("Esc退出调序"),
+        "{footer}"
+    );
+    press(&mut v, Enter);
+    assert!(!v.reordering && v.marked.is_empty());
+    assert!(!frame(&mut v, 80, 24, "").contains("已选"));
+}
+
+#[test]
 fn failed_log_ignores_horizontal_keys_and_live_offset() {
     let mut v = fixture();
     v.status = Failed;

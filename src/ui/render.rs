@@ -346,7 +346,9 @@ impl View {
                         "运行中"
                     };
                     let suffix = format!("  {pct:.1}%  {status}");
-                    end = format!("全库 {done} / {total}  ");
+                    if self.screen != Screen::List || self.status != Status::Pending {
+                        end = format!("全库 {done} / {total}  ");
+                    }
                     let available = w.saturating_sub(
                         line.width() + prefix.width() + suffix.width() + end.width() + 1,
                     );

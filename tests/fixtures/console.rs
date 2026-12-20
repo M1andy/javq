@@ -84,7 +84,7 @@ fn send_keys(seq: &str, events: &[i32]) {
     let h = console("CONIN$");
     for ch in seq.chars() {
         let mut count = 0;
-        let ctrl = ch == '\u{3}';
+        let ctrl = matches!(ch, '\u{3}' | '\u{4}' | '\u{10}' | '\u{15}');
         for &down in events {
             let input = INPUT_RECORD {
                 EventType: KEY_EVENT as u16,
@@ -93,7 +93,7 @@ fn send_keys(seq: &str, events: &[i32]) {
                         bKeyDown: down,
                         wRepeatCount: 1,
                         wVirtualKeyCode: if ctrl {
-                            67
+                            ch as u16 + 64
                         } else if matches!(ch, '/' | '?') {
                             0xbf // VK_OEM_2
                         } else if ch == '\\' {
@@ -106,7 +106,7 @@ fn send_keys(seq: &str, events: &[i32]) {
                         },
                         dwControlKeyState: if ctrl {
                             LEFT_CTRL_PRESSED
-                        } else if ch == '?' {
+                        } else if ch == '?' || ch.is_ascii_uppercase() {
                             SHIFT_PRESSED
                         } else {
                             0
@@ -162,15 +162,31 @@ fn pending_search_edit_and_reorder() {
     f.run(&["scan"]);
     until(|| screen().contains("继续处理"));
     keys("1/02\r");
-    until(|| screen().contains("2/2") && screen().contains("restored"));
+    until(|| screen().contains(">2│#2") && screen().contains("restored"));
     keys("\\01\r");
-    until(|| screen().contains("1/2"));
-    keys("\rj\r");
+    until(|| screen().contains(">1│#1"));
+    keys("v\r");
+    until(|| {
+        let text = screen().replace(['[', ']'], "");
+        text.contains("Enter确认调序") && text.contains("Esc退出调序")
+    });
+    for (key, position) in [
+        ("\u{4}", 2), // Ctrl+D
+        ("gg", 1),
+        ("G", 2),
+        ("\u{15}", 1), // Ctrl+U
+    ] {
+        keys(key);
+        until(|| screen().contains(&format!(">*{position}│#1")));
+    }
+    keys("j\r");
     until(|| {
         f.run(&["list", "--status", "pending", "--limit", "1"])
             .contains("片名 02")
     });
-    until(|| screen().contains("restored"));
+    until(|| {
+        screen().contains(">2│#1") && screen().contains("待处理·2") && !screen().contains("已选")
+    });
     keys("e\u{8}\u{8}\u{8}mkv\r");
     until(|| f.job(1).2.ends_with(".mkv"));
     exit(&mut a, "q", 0);

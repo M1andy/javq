@@ -202,6 +202,23 @@ impl Page {
     pub fn row(&self) -> Option<&Row> {
         self.rows.get(self.selected.checked_sub(self.offset)?)
     }
+
+    pub fn pending_top(
+        top: usize,
+        limit: usize,
+        total: usize,
+        previous: usize,
+        index: usize,
+    ) -> usize {
+        // A two-row window only has room for a neighbour in the travel direction.
+        let above = usize::from(limit >= 3 || (limit == 2 && index < previous));
+        let below = usize::from(limit >= 3 || (limit == 2 && index > previous));
+        top.clamp(
+            (index + 1 + below).saturating_sub(limit),
+            index.saturating_sub(above),
+        )
+        .min(total.saturating_sub(limit))
+    }
 }
 
 pub struct Data {
@@ -321,7 +338,7 @@ impl Data {
         session: bool,
         selected: usize,
         anchor: Option<i64>,
-        limit: usize,
+        viewport: std::ops::Range<usize>,
     ) -> Result<Page> {
         let local = match (session, status) {
             (true, Status::Done) => Some(&self.done),
@@ -341,9 +358,14 @@ impl Data {
             (Some(id), Some(rows)) => rows.iter().position(|r| r.id == id),
             (Some(id), None) => rank(db, status, id)?.filter(|&i| i < total),
         };
+        let previous = selected;
         let selected = index.unwrap_or(selected).min(total.saturating_sub(1));
-        let limit = limit.max(1);
-        let offset = selected / limit * limit;
+        let limit = viewport.len().max(1);
+        let offset = if status == Status::Pending {
+            Page::pending_top(viewport.start, limit, total, previous, selected)
+        } else {
+            selected / limit * limit
+        };
         let take = limit.min(total - offset);
         let rows = if take == 0 {
             Vec::new()
@@ -457,28 +479,34 @@ mod tests {
         data.refresh(&db, Some(1), true)?;
         assert!(data.summary.unknown);
         assert_eq!(Row::load(&db, 101)?.size, None);
-        let p = data.page(&db, Pending, true, 0, None, 50)?;
+        let p = data.page(&db, Pending, true, 0, None, 0..50)?;
         assert_eq!(p.total, 1);
         assert_eq!(p.row().unwrap().size, Some(0));
         assert_eq!(
-            data.page(&db, Pending, false, usize::MAX, None, 13)?
+            data.page(&db, Pending, false, usize::MAX, None, 0..13)?
                 .row()
                 .unwrap()
                 .id,
             10000
         );
         assert_eq!(
-            data.page(&db, Done, false, 0, None, 3)?.row().unwrap().id,
+            data.page(&db, Done, false, 0, None, 0..3)?
+                .row()
+                .unwrap()
+                .id,
             99
         );
-        assert_eq!(data.page(&db, Done, false, 0, Some(100), 3)?.selected, 95);
         assert_eq!(
-            data.page(&db, Done, true, 0, None, 3)?.row().unwrap().id,
+            data.page(&db, Done, false, 0, Some(100), 0..3)?.selected,
+            95
+        );
+        assert_eq!(
+            data.page(&db, Done, true, 0, None, 0..3)?.row().unwrap().id,
             100
         );
         for s in [Failed, Skipped] {
-            assert_eq!(data.page(&db, s, true, 0, None, 10)?.total, 1);
-            assert_eq!(data.page(&db, s, false, 0, None, 10)?.total, 2);
+            assert_eq!(data.page(&db, s, true, 0, None, 0..10)?.total, 1);
+            assert_eq!(data.page(&db, s, false, 0, None, 0..10)?.total, 2);
         }
         change(&mut db, 97, Failed, false, 60.)?;
         assert!(change(&mut db, 97, Failed, false, 60.).is_err());
@@ -499,16 +527,16 @@ mod tests {
         change(&mut db, 102, Skipped, false, 60.)?;
         db.execute_batch("UPDATE jobs SET status='done' WHERE id=101")?;
         data.refresh(&db, Some(0), true)?;
-        assert_eq!(data.page(&db, Done, true, 0, None, 20)?.total, 2);
+        assert_eq!(data.page(&db, Done, true, 0, None, 0..20)?.total, 2);
         for s in [Pending, Skipped, Failed] {
-            assert_eq!(data.page(&db, s, true, 0, None, 20)?.total, 0)
+            assert_eq!(data.page(&db, s, true, 0, None, 0..20)?.total, 0)
         }
-        let p = data.page(&db, Failed, false, 1, Some(97), 9)?;
+        let p = data.page(&db, Failed, false, 1, Some(97), 0..9)?;
         assert!(p.lost);
         assert_eq!(p.row().unwrap().id, 87);
         let mut fresh = Data::new(&config());
         fresh.refresh(&db, None, true)?;
-        assert_eq!(fresh.page(&db, Done, true, 0, None, 3)?.total, 0);
+        assert_eq!(fresh.page(&db, Done, true, 0, None, 0..3)?.total, 0);
         db::acquire(&mut db, 60.)?;
         assert!(change(&mut db, 102, Pending, false, 60.).is_err());
         db::set(&db, "stop_flag", "now")?;
@@ -535,7 +563,7 @@ mod tests {
         );
         let mut data = Data::new(&config());
         data.refresh(&db, None, true)?;
-        let page = data.page(&db, Status::Done, false, 0, Some(26), 25)?;
+        let page = data.page(&db, Status::Done, false, 0, Some(26), 0..25)?;
         assert_eq!(
             (page.offset, page.selected, page.rows.len()),
             (9950, 9974, 25)

@@ -203,13 +203,25 @@ impl Dashboard {
         reloading: bool,
     ) -> Result<()> {
         let v = &mut self.view;
+        let limit = render::page_size(v.width, v.height);
+        let top = if !reloading && index.abs_diff(v.page.selected) >= limit {
+            // Preserve the cursor's screen position on a full-page jump.
+            index.saturating_sub(v.page.selected.saturating_sub(v.page.offset))
+        } else {
+            v.page.offset
+        };
+        let top = if v.status == Status::Pending && anchor.is_none() {
+            Page::pending_top(top, limit, v.page.total, v.page.selected, index)
+        } else {
+            top
+        };
         let page = self.data.as_ref().unwrap().page(
             db,
             v.status,
             v.session,
             index,
             anchor,
-            render::page_size(v.width, v.height),
+            top..top + limit,
         )?;
         let replaced = reloading
             && match (v.row(), page.row()) {
@@ -268,7 +280,7 @@ impl Dashboard {
                 Status::Failed,
                 Status::Skipped,
             ] {
-                v.recent.insert(s, data.page(db, s, true, 0, None, 3)?);
+                v.recent.insert(s, data.page(db, s, true, 0, None, 0..3)?);
             }
         }
         if changed || resized {
@@ -501,7 +513,17 @@ impl Dashboard {
             }
             Intent::Select(i) => {
                 let page = &mut self.view.page;
-                if (page.offset..page.offset + page.rows.len()).contains(&i) {
+                let visible = (page.offset..page.offset + page.rows.len()).contains(&i);
+                if visible
+                    && (self.view.status != Status::Pending
+                        || Page::pending_top(
+                            page.offset,
+                            page.rows.len(),
+                            page.total,
+                            page.selected,
+                            i,
+                        ) == page.offset)
+                {
                     page.selected = i;
                     self.selected();
                 } else {
@@ -852,6 +874,56 @@ mod tests {
     }
 
     #[test]
+    fn pending_scrolls_one_row_at_each_edge_and_keeps_order_on_confirm() -> Result<()> {
+        use KeyCode::*;
+        let (mut app, mut db) = fixture()?;
+        app.view.end = super::End::Finished;
+        db.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(4) UNION ALL SELECT n+1 FROM ids WHERE n<50)
+            INSERT INTO jobs(id,src_key,src_path) SELECT n,n,n FROM ids;",
+        )?;
+        app.refresh(&db, true, false)?;
+        type_text(&mut app, &mut db, "1")?;
+        let size = app.view.page.rows.len();
+        for i in 1..=size + 2 {
+            send(&mut app, &mut db, Down)?;
+            assert_eq!(app.view.page.offset, (i + 2).saturating_sub(size));
+        }
+        for _ in 0..size {
+            send(&mut app, &mut db, Up)?;
+        }
+        assert_eq!((app.view.page.offset, app.view.page.selected), (1, 2));
+        send(&mut app, &mut db, PageDown)?;
+        assert_eq!(app.view.page.offset, 1 + size);
+        send(&mut app, &mut db, PageUp)?;
+        assert_eq!(app.view.page.offset, 1);
+        send(&mut app, &mut db, Home)?;
+        for _ in 1..size {
+            send(&mut app, &mut db, Down)?;
+        }
+        let id = app.view.row().unwrap().id;
+        type_text(&mut app, &mut db, "v")?;
+        send(&mut app, &mut db, Enter)?;
+        send(&mut app, &mut db, Down)?;
+        assert_eq!(app.view.page.offset, 2);
+        send(&mut app, &mut db, Enter)?;
+        assert!(!app.view.reordering && app.view.marked.is_empty());
+        app.refresh(&db, true, false)?;
+        assert_eq!(app.view.row().unwrap().id, id);
+        assert_eq!(app.view.page.selected, size);
+        send(&mut app, &mut db, KeyCode::End)?;
+        assert_eq!(app.view.page.offset, app.view.page.total - size);
+        app.view.height += 5;
+        app.refresh(&db, false, true)?;
+        assert_eq!(
+            app.view.page.offset + app.view.page.rows.len(),
+            app.view.page.total
+        );
+        assert_eq!(app.view.row().unwrap().id, 50);
+        Ok(())
+    }
+
+    #[test]
     fn reorder_shortcuts_work_for_one_task_and_a_marked_block() -> Result<()> {
         use KeyCode::*;
         for batch in [false, true] {
@@ -915,6 +987,53 @@ mod tests {
             );
             assert_eq!(app.view.row().unwrap().id, 2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn marked_pending_moves_across_pages_then_skips_as_one_batch() -> Result<()> {
+        use KeyCode::*;
+        let (mut app, mut db) = fixture()?;
+        app.view.end = super::End::Finished;
+        app.view.height = 9; // two rows per page
+        db.execute_batch(
+            "UPDATE jobs SET status='pending';
+            INSERT INTO jobs(src_key,src_path) VALUES('d','d'),('e','e'),('f','f')",
+        )?;
+        app.refresh(&db, true, false)?;
+        let order = |db: &Connection| -> Result<Vec<i64>> {
+            Ok(db
+                .prepare(&format!(
+                    "SELECT id FROM jobs WHERE status='pending' ORDER BY {}",
+                    db::PENDING_ORDER
+                ))?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        type_text(&mut app, &mut db, "1jvjvjjv")?;
+        assert_eq!(
+            app.view.marked.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [2, 3, 5]
+        );
+        assert_eq!(app.view.page.offset, 4);
+        send(&mut app, &mut db, Enter)?;
+        type_text(&mut app, &mut db, "j")?;
+        assert_eq!(order(&db)?, [1, 4, 6, 2, 3, 5]);
+        assert_eq!(app.view.page.selected, 5);
+        type_text(&mut app, &mut db, "k")?;
+        assert_eq!(order(&db)?, [1, 4, 2, 3, 5, 6]);
+        send(&mut app, &mut db, Esc)?;
+        assert!(!app.view.reordering);
+        assert_eq!(app.view.marked.len(), 3);
+        type_text(&mut app, &mut db, "s")?;
+        assert!(app.view.confirm.as_ref().unwrap().title.contains("3 项"));
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(order(&db)?.len(), 6);
+        type_text(&mut app, &mut db, "sl")?;
+        send(&mut app, &mut db, Enter)?;
+        assert_eq!(order(&db)?, [1, 4, 6]);
+        assert_eq!(app.view.recent[&Skipped].total, 3);
+        assert!(app.view.marked.is_empty());
         Ok(())
     }
 

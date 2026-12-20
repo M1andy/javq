@@ -582,12 +582,12 @@ mod tests {
         move_pending(&mut db, &first, 2, false, 60.)?;
         assert!(move_pending(&mut db, &first, 1, false, 60.).is_err());
         assert_eq!(next(&db)?.unwrap().id, 3);
-        let page = data.page(&db, Status::Pending, false, 0, Some(1), 2)?;
+        let page = data.page(&db, Status::Pending, false, 0, Some(1), 0..2)?;
         assert_eq!(
             (page.offset, page.selected, page.row().unwrap().id),
-            (2, 2, 1)
+            (1, 2, 1)
         );
-        let page = data.page(&db, Status::Pending, true, 0, Some(4), 2)?;
+        let page = data.page(&db, Status::Pending, true, 0, Some(4), 0..2)?;
         assert_eq!(
             (page.total, page.selected, page.row().unwrap().id),
             (2, 1, 4)
@@ -597,7 +597,7 @@ mod tests {
         retry(&db, Some(2))?;
         db.execute("INSERT INTO jobs(src_key,src_path) VALUES ('e','e')", [])?;
         data.refresh(&db, None, true)?;
-        let page = data.page(&db, Status::Pending, false, 0, None, 10)?;
+        let page = data.page(&db, Status::Pending, false, 0, None, 0..10)?;
         assert_eq!(
             page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
             [4, 2, 3, 1, 5]

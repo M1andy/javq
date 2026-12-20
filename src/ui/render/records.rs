@@ -50,8 +50,16 @@ impl View {
         }
         let height = row_height(area.width as usize) as u16;
         let idw = (self.summary.max_id.to_string().len() + 1).max(5);
-        let head = if area.width >= 24 { "序号 " } else { "" };
-        let namew = 12.min((area.width as usize).saturating_sub(2 + head.width() + idw + 3));
+        let pending = self.screen == Screen::List && status == Status::Pending;
+        let position_width = page.total.to_string().len().max(2);
+        let head_width = if pending {
+            position_width + 3
+        } else if area.width >= 24 {
+            "序号 ".width()
+        } else {
+            0
+        };
+        let namew = 12.min((area.width as usize).saturating_sub(2 + head_width + idw + 3));
         let mut remaining = area;
         for (i, row) in page.rows.iter().enumerate() {
             let (record, rest) = split(remaining, height);
@@ -71,12 +79,18 @@ impl View {
             };
             let id = format!("#{}", row.id);
             let name = ellipsis(&number(&row.src), namew);
-            let mut line = Line::from(vec![
-                mark.fg(YELLOW),
-                format!("{head}{id:>idw$}").fg(FG),
-                " │ ".fg(divider),
-                name.clone().fg(FG),
-            ]);
+            let mut line = Line::from(mark.fg(YELLOW));
+            if pending {
+                let position = page.offset + i + 1;
+                let tint = if selected { YELLOW } else { CYAN };
+                line.push_span(format!("{position:>position_width$}").fg(tint).bold());
+                line.push_span(" │ ".fg(divider));
+            } else if head_width > 0 {
+                line.push_span("序号 ".fg(FG));
+            }
+            line.push_span(format!("{id:>idw$}").fg(FG));
+            line.push_span(" │ ".fg(divider));
+            line.push_span(name.clone().fg(FG));
             let path = match status {
                 Status::Pending if session => row.preview.as_deref().unwrap_or(""),
                 Status::Done => row.out.as_deref().unwrap_or("未记录"),
@@ -119,26 +133,26 @@ impl View {
     }
     pub(super) fn records(&self, f: &mut Frame, body: Rect) {
         let (a, b) = split(body, list_height(body.height as usize) as u16);
-        let mut title = format!(
-            "{} · {}  {} / {}",
-            self.status.label(),
-            self.scope(),
-            if self.page.total == 0 {
-                0
-            } else {
-                self.page.selected + 1
-            },
-            self.page.total
-        );
+        let mut title = if self.status == Status::Pending {
+            format!("待处理 · {}", self.page.total)
+        } else {
+            format!(
+                "{} · {}  {} / {}",
+                self.status.label(),
+                self.scope(),
+                if self.page.total == 0 {
+                    0
+                } else {
+                    self.page.selected + 1
+                },
+                self.page.total
+            )
+        };
         if !self.marked.is_empty() {
             title += &format!(" · 已选 {} 项", self.marked.len());
         }
         if self.reordering {
-            title = if body.width < 36 {
-                "调序 j/k Enter/Esc结束".into()
-            } else {
-                format!("调序 · j/k 移动 · Enter/Esc 结束 · {title}")
-            };
+            title = format!("调序 · {title}");
         }
         let area = panel(f, a, &title, true, color(self.status));
         self.rows(f, area, &self.page, self.status, self.session, true);
@@ -203,7 +217,12 @@ mod tests {
                     let rows: Vec<_> = frame.buffer.content.chunks(width).collect();
                     let text = |i: usize| rows[i].iter().map(|c| c.symbol()).collect::<String>();
                     if view.reordering {
-                        assert!(text(1).contains("Enter/Esc"));
+                        assert!(text(1).replace(' ', "").contains("调序·待处理"));
+                        let footer = text(height - 1).replace(' ', "");
+                        assert!(
+                            footer.contains("Enter") && footer.contains("Esc"),
+                            "{footer}"
+                        );
                     }
                     if height >= 9 {
                         assert!(text(1 + top).contains('选'));

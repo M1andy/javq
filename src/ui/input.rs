@@ -388,6 +388,9 @@ impl View {
         } else {
             self.push(List)
         }
+        if self.status != status || self.session != session {
+            self.page = Page::default();
+        }
         self.status = status;
         self.session = session;
         self.field = Field::Input;
