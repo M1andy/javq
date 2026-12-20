@@ -90,6 +90,16 @@ impl Dashboard {
         self.last = None;
         if self.terminal.is_some() {
             let row = Row::load(db, id)?;
+            {
+                let mut previous = self
+                    .tracker
+                    .as_ref()
+                    .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()));
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .start_video(&row.src, previous.as_deref_mut());
+            }
             self.view.current = Some(Current {
                 row,
                 args,

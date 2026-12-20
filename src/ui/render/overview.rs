@@ -206,7 +206,17 @@ impl View {
                         0
                     };
                     for (line, a) in self.live.rows[i..].iter().zip(r.rows()) {
-                        f.render_widget(ellipsis(line, r.width as usize), a)
+                        // Keep the video, stage and percentage intact before
+                        // shortening a long tqdm bar and its timing suffix.
+                        let w = r.width as usize;
+                        let summary = line
+                            .split_once("%|")
+                            .filter(|(head, _)| head.contains(" | ") && head.width() + 2 < w)
+                            .map(|(head, tail)| {
+                                format!("{head}%|{}", ellipsis(tail, w - head.width() - 2))
+                            })
+                            .unwrap_or_else(|| ellipsis(line, w));
+                        f.render_widget(summary, a)
                     }
                 }
                 _ => {}

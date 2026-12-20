@@ -97,7 +97,8 @@ pub struct Tracker {
     started: Option<Instant>,
     timings: BTreeMap<String, f64>,
     recent: VecDeque<Arc<str>>,
-    tail_is_bar: bool,
+    video: String,
+    tail_bar: Option<String>,
     bytes: usize,
     total: usize,
     pub truncated: bool,
@@ -115,6 +116,17 @@ const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 impl Tracker {
+    // Only carry over the bounded display log. Reset stage, timing and
+    // line folding even if consecutive attempts have identical filenames.
+    pub fn start_video(&mut self, src: &str, previous: Option<&mut Self>) {
+        self.video = clean(&crate::data::number(src));
+        if let Some(previous) = previous {
+            self.recent = std::mem::take(&mut previous.recent);
+            self.bytes = std::mem::take(&mut previous.bytes);
+            self.total = std::mem::take(&mut previous.total);
+        }
+    }
+
     pub fn oldest(&self) -> usize {
         self.total - self.recent.len()
     }
@@ -204,16 +216,31 @@ impl Tracker {
             return;
         }
         let parsed = parse(line);
-        let bar = parsed.as_ref().filter(|p| p.is_bar && !continuation);
-        // 只有连续的同阶段进度条复用行号，普通日志会中断覆盖。
-        if self.tail_is_bar && bar.is_some_and(|p| Some(&p.stage) == self.state.stage.as_ref()) {
+        // Speed tests share one display line across all four passes. They
+        // remain excluded from file progress, stage timing and ETA.
+        let bar = if continuation {
+            None
+        } else if line.starts_with("LTX speed test") && TQDM.is_match(line) {
+            Some("LTX speed test")
+        } else {
+            parsed
+                .as_ref()
+                .filter(|p| p.is_bar)
+                .map(|p| p.stage.as_str())
+        };
+        if bar.is_some() && bar == self.tail_bar.as_deref() {
             self.bytes -= self.recent.pop_back().unwrap().len();
         } else {
             self.total += 1;
         }
-        self.tail_is_bar = bar.is_some();
-        self.bytes += line.len();
-        self.recent.push_back(line.into());
+        self.tail_bar = bar.map(str::to_owned);
+        let display: Arc<str> = if bar.is_some() && !self.video.is_empty() {
+            format!("{} | {line}", self.video).into()
+        } else {
+            line.into()
+        };
+        self.bytes += display.len();
+        self.recent.push_back(display);
         while self.recent.len() > MAX_LINES || self.bytes > MAX_BYTES {
             self.bytes -= self.recent.pop_front().unwrap().len();
         }
@@ -417,6 +444,40 @@ mod tests {
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn speed_test_and_video_boundaries() -> io::Result<()> {
+        let raw = concat!(
+            "\rLTX speed test 1/4 scan:   0%|          | 0/209 [00:00<?, ?frame/s]\x1b[A",
+            "\rLTX speed test 1/4 scan:   2%|▏         | 4/209 [00:03<02:35,  1.31frame/s]",
+            "\rLTX speed test 2/4 encode: 100%|#| 209/209",
+            "\rLTX speed test 3/4 denoise: 100%|#| 209/209",
+            "\rLTX speed test 4/4 compose: 100%|██████████| 209/209 [00:54<00:00,  3.87frame/s]\n",
+        );
+        let mut first = Tracker::default();
+        first.start_video("dass-123-C.mp4", None);
+        let tracker = Mutex::new(first);
+        let mut saved = Vec::new();
+        pump(raw.as_bytes(), &mut saved, &tracker)?;
+        let mut first = tracker.into_inner().unwrap();
+        assert_eq!(saved, raw.as_bytes());
+        assert_eq!(first.total, 1);
+        assert!(first.recent[0].contains("speed test 4/4 compose"));
+        assert!(first.state.stage.is_none() && first.timings().is_none());
+        assert_eq!(first.state.pct, 0.);
+        first.observe("LTX 1/4 scan: 100%|", false);
+        let mut next = Tracker::default();
+        next.start_video("ABC-002.mkv", Some(&mut first));
+        next.observe("LTX 1/4 scan: 0%|", false);
+        next.observe("LTX 1/4 scan: 50%|", false);
+        assert_eq!(next.total, 3);
+        assert_eq!(&*next.recent[1], "DASS-123 | LTX 1/4 scan: 100%|");
+        assert_eq!(&*next.recent[2], "ABC-002 | LTX 1/4 scan: 50%|");
+        assert_eq!(next.state.stage.as_deref(), Some("LTX 1/4 scan"));
+        assert_eq!(next.state.last, "LTX 1/4 scan: 50%|");
+        assert!((next.state.pct - 2.5).abs() < 1e-6);
+        Ok(())
+    }
 
     #[test]
     fn live_progress_updates_in_place() -> io::Result<()> {

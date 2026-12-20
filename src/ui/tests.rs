@@ -135,18 +135,22 @@ fn frame(v: &mut View, w: u16, h: u16, name: &str) -> String {
 #[test]
 fn overview_shows_only_the_latest_denoise_bar() {
     let mut v = fixture();
-    let tracker = Mutex::new(Tracker::default());
+    let mut tracker = Tracker::default();
+    tracker.start_video("DASS-123.mp4", None);
+    let tracker = Mutex::new(tracker);
     let mut raw = String::from("LTX 2/4 encode: 100%|#| 16880/16880\r\n");
     for step in [
         1897, 1918, 1928, 1949, 1970, 1980, 2001, 2022, 2032, 2053, 2074, 2084,
     ] {
-        raw.push_str(&format!("\rLTX 3/4 denoise:  12%|█▏        | {step}/16880"));
+        raw.push_str(&format!("\rLTX 3/4 denoise:  12%|█▏        | {step}/16880 [02:48<2:08:56, 1.91step/s, run 4:47:57 left]"));
     }
     crate::progress::pump(raw.as_bytes(), io::sink(), &tracker).unwrap();
     v.live = tracker.into_inner().unwrap().lines(None, 12);
     let text = frame(&mut v, 109, 55, "");
     assert_eq!(text.matches("LTX3/4denoise").count(), 1, "{text}");
     assert!(text.contains("LTX2/4encode") && text.contains("2084/16880"));
+    let compact = frame(&mut v, 80, 55, "");
+    assert!(compact.contains("DASS-123|LTX3/4denoise:12%"), "{compact}");
 }
 
 #[test]
