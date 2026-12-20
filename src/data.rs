@@ -142,6 +142,22 @@ impl Row {
         )?)
     }
 
+    /// Check every marked attempt, including rows outside the current page.
+    pub fn unchanged(db: &Connection, rows: &[Self], status: Status) -> Result<bool> {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {FIELDS} FROM jobs WHERE id=? AND status=?"
+        ))?;
+        for row in rows {
+            let current = stmt
+                .query_row(params![row.id, status.key()], Self::read)
+                .optional()?;
+            if current.is_none_or(|r| !r.same_attempt(row) || r.queue_order != row.queue_order) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let error: Option<String> = r.get(7)?;
         // A rejected attempt never started. Older workers left a previous
@@ -194,7 +210,7 @@ pub struct Data {
     version: Option<i64>,
     remaining: usize,
     done: VecDeque<Row>,
-    retryable: HashSet<i64>,
+    recorded: HashSet<i64>,
     failed: VecDeque<Row>,
     skipped: VecDeque<Row>,
     previews: Previews,
@@ -208,7 +224,7 @@ impl Data {
             version: None,
             remaining: usize::MAX,
             done: VecDeque::new(),
-            retryable: HashSet::new(),
+            recorded: HashSet::new(),
             failed: VecDeque::new(),
             skipped: VecDeque::new(),
             previews: Previews::new(cfg),
@@ -219,7 +235,8 @@ impl Data {
     pub fn record(&mut self, db: &Connection, id: i64, status: Status) -> Result<()> {
         self.loaded = false;
         self.previews.remove(id);
-        if self.retryable.remove(&id) {
+        if self.recorded.remove(&id) {
+            self.done.retain(|r| r.id != id);
             self.failed.retain(|r| r.id != id);
             self.skipped.retain(|r| r.id != id);
         }
@@ -237,9 +254,7 @@ impl Data {
             )
             .optional()?;
         if let Some(row) = row {
-            if status != Status::Done {
-                self.retryable.insert(id);
-            }
+            self.recorded.insert(id);
             records.push_front(row);
         }
         Ok(())
@@ -263,12 +278,12 @@ impl Data {
     /// A different connection may have retried (and even finished) an item
     /// while we were on the finish page. Never import its new result.
     fn reconcile(&mut self, db: &Connection) -> Result<()> {
-        if self.failed.is_empty() && self.skipped.is_empty() {
+        if self.recorded.is_empty() {
             return Ok(());
         }
         // Join only IDs from this session. An external heartbeat must not
         // issue one SQL statement per local failure or load unrelated jobs.
-        let ids = serde_json::to_string(&self.retryable)?;
+        let ids = serde_json::to_string(&self.recorded)?;
         let mut stmt = db.prepare(
             "SELECT j.id,j.status,j.finished_at FROM json_each(?1) AS ids
              CROSS JOIN jobs AS j ON j.id=ids.value",
@@ -282,6 +297,7 @@ impl Data {
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         for (status, rows) in [
+            (Status::Done, &mut self.done),
             (Status::Failed, &mut self.failed),
             (Status::Skipped, &mut self.skipped),
         ] {
@@ -290,7 +306,7 @@ impl Data {
                     .get(&r.id)
                     .is_some_and(|(s, t)| s == status.key() && *t == r.finish);
                 if !valid {
-                    self.retryable.remove(&r.id);
+                    self.recorded.remove(&r.id);
                 }
                 valid
             });
@@ -397,7 +413,7 @@ mod tests {
         stale: f64,
     ) -> Result<()> {
         let expected = Row::load(db, id)?;
-        db::change(db, &expected, status, running, stale)
+        db::change(db, &[expected], status, running, stale)
     }
     fn config() -> Config {
         serde_json::from_str(include_str!("../defaults.json")).unwrap()

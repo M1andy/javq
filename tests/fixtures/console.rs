@@ -178,6 +178,31 @@ fn pending_search_edit_and_reorder() {
 }
 
 #[test]
+fn batch_and_help() {
+    if !isolated("batch_and_help") {
+        return;
+    }
+    let f = Fixture::new("ok");
+    let mut a = app(&f, &["run", "--no-scan"]);
+    until(|| screen().contains("暂无任务"));
+    f.run(&["scan"]);
+    until(|| screen().contains("继续处理"));
+    keys("1vjv?");
+    until(|| screen().contains("快捷键帮助") && screen().contains("批量跳过"));
+    keys("?z");
+    until(|| screen().contains("输入文件路径") && !screen().contains("选中任务"));
+    keys("zs");
+    until(|| screen().contains("跳过2项"));
+    keys("l\r");
+    until(|| f.job(1).0 == "skipped" && f.job(2).0 == "skipped");
+    keys("5vjvu");
+    until(|| screen().contains("重新入队2项"));
+    keys("l\r");
+    until(|| f.job(1).0 == "pending" && f.job(2).0 == "pending");
+    exit(&mut a, "q", 0);
+}
+
+#[test]
 fn interactive() {
     if !isolated("interactive") {
         return;

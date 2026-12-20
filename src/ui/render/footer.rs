@@ -49,10 +49,12 @@ fn editor_line(editor: &edit::Editor, width: usize) -> Line<'static> {
 fn cap(h: &Hint, mono: bool, compact: u8) -> Line<'static> {
     let label = match (compact, h.key, h.label) {
         (2, "?", _) => "",
+        (2, "Enter", "确认调序") => "确认",
+        (2, "Esc", "退出调序") => "退出",
         (2, "Ctrl+C", "强制退出") => "强退",
         (2, "", "当前任务完成后退出") => "做完后停",
         (2, "", "等待保存断点") => "保存中",
-        (1 | 2, "u", _) => "入队",
+        (1 | 2, "u", "重新入队") => "入队",
         (1 | 2, "L", _) => "日志",
         (1 | 2, "c", _) => "继续",
         (1 | 2, "y", _) => "复制",
@@ -149,7 +151,7 @@ impl View {
                     }),
                 )
             } else {
-                if !dialog {
+                if !dialog && !self.reordering {
                     let mut scope = self.scope().to_string();
                     if self.screen == Screen::List && self.page.total == 0 {
                         scope += " · 暂无任务"
@@ -164,12 +166,19 @@ impl View {
                 let mut local = hints.iter().filter(|h| !h.right).collect::<Vec<_>>();
                 if mode == 2 {
                     local.sort_by_key(|h| match h.key {
+                        "Enter" | "Esc" if self.reordering => 0,
+                        "v" | "s" | "u" | "Esc" | "Enter"
+                            if self.screen == Screen::List && !self.marked.is_empty() =>
+                        {
+                            0
+                        }
+                        _ if self.screen == Screen::List && !self.marked.is_empty() => 1,
                         "e" | "/\\" | "Enter"
                             if matches!(self.status, Status::Pending | Status::Done) =>
                         {
                             0
                         }
-                        "z" | "u" | "s" | "L" | "Esc" | "j/k" => 1,
+                        "v" | "z" | "u" | "s" | "L" | "Esc" | "j/k" => 1,
                         _ => 2,
                     });
                 }

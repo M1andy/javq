@@ -62,7 +62,13 @@ impl View {
             let (r, next) = split(record, 1);
             let selected = focused && page.offset + i == page.selected;
             let divider = if selected { LABEL } else { EDGE };
-            let mark = if selected { "> " } else { "  " };
+            let marked = focused && self.marked.iter().any(|r| r.id == row.id);
+            let mark = match (selected, marked) {
+                (true, true) => ">*",
+                (false, true) => " *",
+                (true, false) => "> ",
+                _ => "  ",
+            };
             let id = format!("#{}", row.id);
             let name = ellipsis(&number(&row.src), namew);
             let mut line = Line::from(vec![
@@ -124,6 +130,9 @@ impl View {
             },
             self.page.total
         );
+        if !self.marked.is_empty() {
+            title += &format!(" · 已选 {} 项", self.marked.len());
+        }
         if self.reordering {
             title = if body.width < 36 {
                 "调序 j/k Enter/Esc结束".into()

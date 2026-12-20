@@ -16,6 +16,7 @@ pub(super) enum Intent {
     Load(usize, Option<i64>),
     Select(usize),
     Move(usize),
+    Shift(isize),
     CheckOutput,
     SetOutput(db::OutputPath),
     Search(bool),
@@ -153,8 +154,10 @@ impl View {
         }
         if self.reordering {
             add("j/k", "移动任务");
-            add("Enter", "结束调序");
-            add("Esc", "结束调序");
+            add("Enter", "确认调序");
+            add("Esc", "退出调序");
+            add("Ctrl+D/U", "翻页");
+            add("gg/G", "首尾");
             return hints;
         }
         let searchable =
@@ -163,6 +166,7 @@ impl View {
         let path = self.path();
         let writable = !self.readonly && self.stopping.is_empty() && self.dialog_fits();
         let command = self.command_mode();
+        let batch = self.screen == List && !self.marked.is_empty();
         let mut paths = false;
         match self.screen {
             Overview => {
@@ -190,10 +194,15 @@ impl View {
             List | Item => {
                 if self.row().is_some() {
                     if self.screen == List {
-                        add("j/k", "选择");
+                        add("j/k", "移动光标");
+                        if self.status != Running {
+                            add("v", "勾选/取消");
+                        }
                         if self.status == Pending && writable {
-                            add("Enter", "调序");
-                            add("e", "修改输出路径");
+                            add("Enter", if batch { "批量调序" } else { "调序" });
+                            if !batch {
+                                add("e", "修改输出路径");
+                            }
                             add("i", "详情");
                         } else {
                             add(
@@ -280,15 +289,25 @@ impl View {
                 },
             );
         }
-        if writable && matches!(self.screen, List | Item) && self.row().is_some() {
+        if writable
+            && (self.screen == List || self.screen == Item && self.marked.is_empty())
+            && self.row().is_some()
+        {
             match self.status {
-                Pending => add("s", "跳过"),
-                Failed | Skipped => add("u", "重新入队"),
+                Pending => add("s", if batch { "批量跳过" } else { "跳过" }),
+                Done | Failed | Skipped => add(
+                    "u",
+                    if batch {
+                        "批量入队"
+                    } else {
+                        "重新入队"
+                    },
+                ),
                 _ => {}
             }
         }
         if self.screen != Overview {
-            add("Esc", "返回")
+            add("Esc", if batch { "清空选择" } else { "返回" })
         }
         let mut right = |key, label| {
             hints.push(Hint {
@@ -348,6 +367,9 @@ impl View {
         self.max_scroll = 0;
     }
     pub(super) fn back(&mut self) {
+        if self.screen == List {
+            self.marked.clear();
+        }
         if let Detail(p) = self.screen {
             self.offsets.insert(p, self.scroll);
         }
@@ -358,6 +380,7 @@ impl View {
         self.max_scroll = 0;
     }
     fn open_list(&mut self, status: Status, session: bool) -> Intent {
+        self.marked.clear();
         if self.contains(List) {
             while self.screen != List {
                 self.back()
@@ -394,14 +417,32 @@ impl View {
         }
     }
 
-    fn navigate(&mut self, delta: isize) -> Intent {
+    fn navigate(&mut self, delta: isize, wrap: bool) -> Intent {
         let tail = delta == isize::MAX;
         match self.screen {
             Overview => self.move_focus(delta, false),
             List => {
-                if self.page.total > 0 {
-                    return Intent::Select(step(self.page.selected, delta, self.page.total));
+                let total = self.page.total;
+                if total == 0 {
+                    return Intent::None;
                 }
+                let target = if wrap {
+                    step(self.page.selected, delta, total)
+                } else {
+                    self.page
+                        .selected
+                        .saturating_add_signed(delta)
+                        .min(total - 1)
+                };
+                return if !self.reordering {
+                    Intent::Select(target)
+                } else if total < 2 || self.readonly || !self.stopping.is_empty() {
+                    Intent::None
+                } else if self.marked.is_empty() {
+                    Intent::Move(target)
+                } else {
+                    Intent::Shift(delta)
+                };
             }
             Detail(Live) => {
                 let max = self.live.total.saturating_sub(self.live.rows.len());
@@ -435,7 +476,11 @@ impl View {
                 let Some(row) = self.row() else { return };
                 let reason = row.error.as_deref().unwrap_or("未记录");
                 let (name, note) = match status {
-                    Pending => ("跳过", "此任务将移到跳过列表。"),
+                    Pending => ("跳过", "所选任务将移到跳过列表。"),
+                    Done => (
+                        "重新入队",
+                        "重置处理次数。已有输出不会覆盖，处理时将自动跳过。",
+                    ),
                     Skipped => (
                         "重新入队",
                         "重置处理次数，保留输出路径和断点。源文件缺失会再次跳过。",
@@ -445,15 +490,30 @@ impl View {
                         "重置处理次数并清除错误，保留输出路径、断点与日志。",
                     ),
                 };
-                (
-                    format!("{name} #{id} · {}", clean(&number(&row.src))),
-                    format!(
-                        "{}\n{} · {}\n{note}",
-                        clean(&row.src),
-                        status.label(),
-                        clean(reason)
-                    ),
-                )
+                if !self.marked.is_empty() {
+                    let ids = self
+                        .marked
+                        .iter()
+                        .take(6)
+                        .map(|r| format!("#{}", r.id))
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    let more = if self.marked.len() > 6 { " …" } else { "" };
+                    (
+                        format!("{name} {} 项", self.marked.len()),
+                        format!("{} · {ids}{more}\n{note}", status.label()),
+                    )
+                } else {
+                    (
+                        format!("{name} #{id} · {}", clean(&number(&row.src))),
+                        format!(
+                            "{}\n{} · {}\n{note}",
+                            clean(&row.src),
+                            status.label(),
+                            clean(reason)
+                        ),
+                    )
+                }
             }
             Action::Continue => {
                 let cap = self
@@ -504,22 +564,6 @@ impl View {
             return Intent::None;
         }
         let yy = self.yank_until.take().is_some_and(|t| Instant::now() < t);
-        if self.reordering {
-            let delta = match code {
-                Char('j') | Down => 1,
-                Char('k') | Up => -1,
-                Esc | Enter => {
-                    self.reordering = false;
-                    return Intent::None;
-                }
-                _ => return Intent::None,
-            };
-            return if self.page.total > 1 && !self.readonly && self.stopping.is_empty() {
-                Intent::Move(step(self.page.selected, delta, self.page.total))
-            } else {
-                Intent::None
-            };
-        }
         if self.confirm.is_some() {
             if key.kind != KeyEventKind::Press {
                 return Intent::None;
@@ -550,13 +594,21 @@ impl View {
             _ => self.height.saturating_sub(5).max(1),
         } as isize;
         match code {
-            Char('j') | Down if has("j/k") => return self.navigate(1),
-            Char('k') | Up if has("j/k") => return self.navigate(-1),
-            PageDown => return self.navigate(page),
-            PageUp => return self.navigate(-page),
+            Char('j') | Down if has("j/k") => return self.navigate(1, true),
+            Char('k') | Up if has("j/k") => return self.navigate(-1, true),
+            PageDown => return self.navigate(page, false),
+            PageUp => return self.navigate(-page, false),
             Char('g') if !gg => self.prefix = true,
-            Home | Char('g') => return self.navigate(isize::MIN + 1),
-            KeyCode::End | Char('G') => return self.navigate(isize::MAX),
+            Home | Char('g') => return self.navigate(isize::MIN + 1, false),
+            KeyCode::End | Char('G') => return self.navigate(isize::MAX, false),
+            _ if self.reordering => {
+                if matches!(code, Esc | Enter) {
+                    self.reordering = false;
+                    if code == Enter {
+                        self.marked.clear();
+                    }
+                }
+            }
             Left | Right | Char('h' | 'l') if has("h/l") => {
                 let delta = if matches!(code, Left | Char('h')) {
                     -1
@@ -590,16 +642,26 @@ impl View {
                         self.scroll = 0;
                     }
                 } else {
-                    return self.navigate(delta);
+                    return self.navigate(delta, true);
                 }
             }
             _ if key.kind != KeyEventKind::Press => {}
             Char('q' | 'Q') if has("q") => return Intent::Quit,
             Char('c') if has("c") => self.prompt(Action::Continue),
             Char('r' | 'R') => return Intent::Refresh,
+            Esc if self.screen == List && !self.marked.is_empty() => self.marked.clear(),
             Esc => self.back(),
             F(1) | Char('?') if self.screen == Help => self.back(),
             _ if self.screen == Help => {}
+            Char('v') if has("v") => {
+                let row = self.row().unwrap();
+                if let Some(i) = self.marked.iter().position(|r| r.id == row.id) {
+                    self.marked.remove(i);
+                } else {
+                    self.marked.push(row.clone());
+                }
+                self.feedback = None;
+            }
             Char('/' | '\\') if has("/\\") => {
                 self.feedback = None;
                 self.editor = Some(Editor::new(
@@ -683,6 +745,15 @@ impl View {
                     List if self.status == Pending && has("s") => {
                         self.feedback = None;
                         self.reordering = true;
+                        if let Some(first) = self.marked.first() {
+                            if !self
+                                .marked
+                                .iter()
+                                .any(|r| Some(r.id) == self.row().map(|r| r.id))
+                            {
+                                return Intent::Load(self.page.selected, Some(first.id));
+                            }
+                        }
                     }
                     List => self.push(Item),
                     _ => {}

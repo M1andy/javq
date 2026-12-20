@@ -280,32 +280,25 @@ pub fn summary(db: &Connection) -> Result<Summary> {
 }
 
 pub fn retry(db: &Connection, id: Option<i64>) -> Result<()> {
-    let n = reset(db, id, None)?;
+    let n = db.execute(
+        "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL
+         WHERE (?1 IS NULL OR id=?1) AND status IN ('failed','skipped')",
+        [id],
+    )?;
     println!("已重置 {n} 个失败或跳过的任务");
     Ok(())
 }
 
-fn reset(db: &Connection, id: Option<i64>, expected: Option<&str>) -> rusqlite::Result<usize> {
+pub fn skip(db: &Connection, id: i64) -> rusqlite::Result<usize> {
     db.execute(
-        "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL
-         WHERE (?1 IS NULL OR id=?1) AND status IN ('failed','skipped') AND (?2 IS NULL OR status=?2)",
-        params![id,expected],
-    )
-}
-
-pub fn skip(db: &Connection, id: i64, interactive: bool) -> rusqlite::Result<usize> {
-    db.execute(
-        "UPDATE jobs SET status='skipped',
-       error=CASE WHEN ?2 THEN '手动跳过' ELSE error END,
-       finished_at=CASE WHEN ?2 THEN ?3 ELSE finished_at END
-       WHERE id=?1 AND (status='pending' OR (NOT ?2 AND status='failed'))",
-        params![id, interactive, now()],
+        "UPDATE jobs SET status='skipped' WHERE id=? AND status IN ('pending','failed')",
+        [id],
     )
 }
 
 fn edit<'a>(
     db: &'a mut Connection,
-    selected: &Row,
+    selected: &[Row],
     expected: Status,
     running: bool,
     stale: f64,
@@ -320,15 +313,9 @@ fn edit<'a>(
     if running {
         ensure!(get(&tx, "stop_flag")?.is_empty(), "正在停止");
     }
-    let current = Row::load(&tx, selected.id)?;
+    ensure!(!selected.is_empty(), "未选择任务");
     ensure!(
-        current.same_attempt(selected)
-            && current.queue_order == selected.queue_order
-            && tx.query_row(
-                "SELECT status=? FROM jobs WHERE id=?",
-                params![expected.key(), selected.id],
-                |r| r.get::<_, bool>(0)
-            )?,
+        Row::unchanged(&tx, selected, expected)?,
         "任务状态已变化，已刷新"
     );
     Ok(tx)
@@ -336,19 +323,28 @@ fn edit<'a>(
 
 pub fn change(
     db: &mut Connection,
-    selected: &Row,
+    selected: &[Row],
     expected: Status,
     running: bool,
     stale: f64,
 ) -> Result<()> {
     let tx = edit(db, selected, expected, running, stale)?;
-    let id = selected.id;
+    let ids = serde_json::to_string(&selected.iter().map(|row| row.id).collect::<Vec<_>>())?;
     let n = match expected {
-        Status::Pending => skip(&tx, id, true)?,
-        Status::Failed | Status::Skipped => reset(&tx, Some(id), Some(expected.key()))?,
-        _ => 0,
+        Status::Pending => tx.execute(
+            "UPDATE jobs SET status='skipped',error='手动跳过',finished_at=?2
+             WHERE id IN (SELECT value FROM json_each(?1)) AND status='pending'",
+            params![ids, now()],
+        )?,
+        Status::Done | Status::Failed | Status::Skipped => tx.execute(
+            "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL,
+             progress=CASE WHEN status='done' THEN 0 ELSE progress END
+             WHERE id IN (SELECT value FROM json_each(?1)) AND status=?2",
+            params![ids, expected.key()],
+        )?,
+        Status::Running => 0,
     };
-    ensure!(n == 1, "任务状态已变化，已刷新");
+    ensure!(n == selected.len(), "任务状态已变化，已刷新");
     tx.commit()?;
     Ok(())
 }
@@ -399,7 +395,13 @@ pub fn set_output(
         key != crate::scan::path_key(&selected.src),
         "输出不能与输入相同"
     );
-    let tx = edit(db, selected, Status::Pending, running, stale)?;
+    let tx = edit(
+        db,
+        std::slice::from_ref(selected),
+        Status::Pending,
+        running,
+        stale,
+    )?;
     let conflict: bool = tx.query_row(
         r"SELECT EXISTS(SELECT 1 FROM jobs WHERE id<>?1 AND
             (src_key=?2 OR custom_output_key=?2 OR lower(replace(out_path,'/','\'))=?2))",
@@ -424,7 +426,13 @@ pub fn move_pending(
     running: bool,
     stale: f64,
 ) -> Result<()> {
-    let tx = edit(db, selected, Status::Pending, running, stale)?;
+    let tx = edit(
+        db,
+        std::slice::from_ref(selected),
+        Status::Pending,
+        running,
+        stale,
+    )?;
     let from = selected.queue_order.unwrap_or(selected.id);
     let to: i64 = tx
         .query_row(
@@ -455,6 +463,63 @@ pub fn move_pending(
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Pack towards the leading edge of the move, then shift the entire block.
+/// Positions among the unmarked rows are also valid insertion indices.
+pub fn shift_pending(
+    db: &mut Connection,
+    marked: &mut [Row],
+    delta: isize,
+    limit: usize,
+    running: bool,
+    stale: f64,
+) -> Result<()> {
+    let tx = edit(db, marked, Status::Pending, running, stale)?;
+    let slots = tx
+        .prepare(&format!(
+            "SELECT id,COALESCE(queue_order,id) FROM jobs WHERE status='pending'
+         ORDER BY {PENDING_ORDER} LIMIT ?"
+        ))?
+        .query_map([limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut orders = marked
+        .iter()
+        .map(|r| (r.id, r.queue_order))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut block = Vec::with_capacity(marked.len());
+    let mut ids = Vec::with_capacity(slots.len());
+    let mut start = 0;
+    for &(id, _) in &slots {
+        if orders.contains_key(&id) {
+            if block.is_empty() || delta > 0 {
+                start = ids.len();
+            }
+            block.push(id);
+        } else {
+            ids.push(id);
+        }
+    }
+    ensure!(block.len() == marked.len(), "选中任务已离开列表");
+    let target = start.saturating_add_signed(delta).min(ids.len());
+    ids.splice(target..target, block);
+    {
+        let mut update = tx.prepare("UPDATE jobs SET queue_order=?1 WHERE id=?2")?;
+        for ((original, slot), id) in slots.into_iter().zip(ids) {
+            if original != id {
+                let order = (slot != id).then_some(slot);
+                update.execute(params![order, id])?;
+                if let Some(value) = orders.get_mut(&id) {
+                    *value = order;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    for row in marked {
+        row.queue_order = orders[&row.id];
+    }
     Ok(())
 }
 
@@ -569,7 +634,8 @@ mod tests {
         set_output(&mut db, &first, path, false, 60.)?;
         assert!(set_output(&mut db, &first, path, false, 60.).is_err());
         assert!(set_output(&mut db, &second, path, false, 60.).is_err());
-        skip(&db, 1, true)?;
+        let edited = Row::load(&db, 1)?;
+        change(&mut db, &[edited], Status::Pending, false, 60.)?;
         retry(&db, Some(1))?;
         let job = next(&db)?.unwrap();
         assert!(job.custom_output);

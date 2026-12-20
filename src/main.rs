@@ -123,7 +123,7 @@ fn execute() -> Result<u8> {
         Action::List { status, limit } => ui::list(&db::open()?, status, limit)?,
         Action::Retry { id, .. } => db::retry(&db::open()?, id)?,
         Action::Skip { id } => {
-            let n = db::skip(&db::open()?, id, false)?;
+            let n = db::skip(&db::open()?, id)?;
             println!(
                 "任务 #{id} {}",
                 if n == 1 {

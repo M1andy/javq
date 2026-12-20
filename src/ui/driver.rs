@@ -218,6 +218,8 @@ impl Dashboard {
                 _ => true,
             };
         let lost = page.lost;
+        let stale_marks =
+            reloading && !v.marked.is_empty() && !Row::unchanged(db, &v.marked, v.status)?;
         v.page = page;
         if v.status == Status::Running && v.readonly {
             v.other_command = db::get(db, "jasna_command")?;
@@ -233,8 +235,10 @@ impl Dashboard {
             }
             v.field = Field::Input;
         }
-        if lost || replaced {
+        if lost || replaced || stale_marks {
             // Buffered keys targeted the previously displayed row.
+            v.confirm = None;
+            v.marked.clear();
             v.editor = None;
             v.reordering = false;
             self.discard = true;
@@ -462,8 +466,8 @@ impl Dashboard {
                     }
                 }
             }
-            Intent::Move(_) | Intent::SetOutput(_) => {
-                let v = &self.view;
+            Intent::Move(_) | Intent::Shift(_) | Intent::SetOutput(_) => {
+                let v = &mut self.view;
                 let row = v
                     .row()
                     .filter(|_| v.status == Status::Pending && !v.readonly && v.stopping.is_empty())
@@ -474,6 +478,14 @@ impl Dashboard {
                 db.busy_timeout(Duration::from_millis(40))?;
                 let result = match &intent {
                     Intent::Move(target) => db::move_pending(db, row, *target, running, self.stale),
+                    Intent::Shift(delta) => db::shift_pending(
+                        db,
+                        &mut v.marked,
+                        *delta,
+                        v.page.total,
+                        running,
+                        self.stale,
+                    ),
                     Intent::SetOutput(path) => db::set_output(db, row, path, running, self.stale),
                     _ => unreachable!(),
                 };
@@ -538,7 +550,18 @@ impl Dashboard {
                             .row()
                             .filter(|r| r.id == id && self.view.status == status)
                         {
-                            db::change(db, row, status, self.view.end == End::Running, self.stale)
+                            let selected = if self.view.marked.is_empty() {
+                                std::slice::from_ref(row)
+                            } else {
+                                &self.view.marked
+                            };
+                            db::change(
+                                db,
+                                selected,
+                                status,
+                                self.view.end == End::Running,
+                                self.stale,
+                            )
                         } else {
                             Err(anyhow::anyhow!("任务状态已变化，已刷新"))
                         }
@@ -554,25 +577,31 @@ impl Dashboard {
                         self.view.focus = Panel::File;
                         self.view.screen = Screen::Overview;
                         self.view.stack.clear();
+                        self.view.marked.clear();
                         self.last = None;
                         return Ok(true);
                     }
                     Action::Change(id, status) => {
                         let skip = status == Status::Pending;
-                        self.committed(
-                            db,
-                            id,
-                            if skip {
-                                Status::Skipped
-                            } else {
-                                Status::Pending
-                            },
-                            None,
-                        )?;
+                        let target = if skip {
+                            Status::Skipped
+                        } else {
+                            Status::Pending
+                        };
+                        let marked = std::mem::take(&mut self.view.marked);
+                        let label = if marked.is_empty() {
+                            self.committed(db, id, target, None)?;
+                            format!("#{id}")
+                        } else {
+                            for row in &marked {
+                                self.committed(db, row.id, target, None)?;
+                            }
+                            format!("{} 项", marked.len())
+                        };
                         self.refresh(db, true, false)?;
                         self.discard = false;
                         self.message(format!(
-                            "✓ #{id} {}",
+                            "✓ {label} {}",
                             if skip {
                                 "已跳过"
                             } else {
@@ -823,6 +852,122 @@ mod tests {
     }
 
     #[test]
+    fn reorder_shortcuts_work_for_one_task_and_a_marked_block() -> Result<()> {
+        use KeyCode::*;
+        for batch in [false, true] {
+            let (mut app, mut db) = fixture()?;
+            app.view.end = super::End::Finished;
+            db.execute_batch(
+                "UPDATE jobs SET status='pending';
+                 WITH RECURSIVE ids(n) AS (VALUES(4) UNION ALL SELECT n+1 FROM ids WHERE n<40)
+                 INSERT INTO jobs(id,src_key,src_path) SELECT n,n,n FROM ids;",
+            )?;
+            app.refresh(&db, true, false)?;
+            type_text(&mut app, &mut db, if batch { "1jvjjv" } else { "1jjj" })?;
+            send(&mut app, &mut db, Enter)?;
+            let size = app.view.page.rows.len();
+            let first = usize::from(batch);
+            for (key, modifiers, expected) in [
+                (Char('d'), KeyModifiers::CONTROL, 3 + size),
+                (Char('u'), KeyModifiers::CONTROL, 3),
+                (PageDown, KeyModifiers::NONE, 3 + size),
+                (Char('p'), KeyModifiers::CONTROL, 3),
+                (Char('G'), KeyModifiers::SHIFT, 39),
+                (PageUp, KeyModifiers::NONE, 39 - size),
+                (Char('g'), KeyModifiers::NONE, 39 - size),
+                (Char('g'), KeyModifiers::NONE, first),
+                (KeyCode::End, KeyModifiers::NONE, 39),
+                (Home, KeyModifiers::NONE, first),
+            ] {
+                let intent = app.view.key(KeyEvent::new(key, modifiers));
+                app.apply(&mut db, intent)?;
+                assert!(app.view.reordering && !app.discard);
+                assert_eq!(app.view.page.selected, expected, "{key:?}");
+                assert_eq!(app.view.row().unwrap().id, 4);
+                if batch {
+                    let prev = expected - app.view.page.offset - 1;
+                    assert_eq!(app.view.page.rows[prev].id, 2);
+                }
+            }
+            send(&mut app, &mut db, Enter)?;
+            assert_eq!(db::next(&db)?.unwrap().id, if batch { 2 } else { 4 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_marks_pack_in_queue_order_towards_the_move() -> Result<()> {
+        use KeyCode::*;
+        for (key, expected) in [('j', [1, 3, 5, 2, 4, 6]), ('k', [2, 4, 1, 3, 5, 6])] {
+            let (mut app, mut db) = fixture()?;
+            app.view.end = super::End::Finished;
+            db.execute_batch(
+                "UPDATE jobs SET status='pending';
+                 INSERT INTO jobs(src_key,src_path) VALUES('d','d'),('e','e'),('f','f')",
+            )?;
+            app.refresh(&db, true, false)?;
+            type_text(&mut app, &mut db, "1jjjvkkv")?;
+            send(&mut app, &mut db, Enter)?;
+            send(&mut app, &mut db, Char(key))?;
+            assert_eq!(
+                app.view.page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(app.view.row().unwrap().id, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn marked_results_requeue_in_session_and_global_lists() -> Result<()> {
+        use KeyCode::*;
+        for status in [Done, Failed, Skipped] {
+            for session in [false, true] {
+                let (mut app, mut db) = fixture()?;
+                app.view.end = super::End::Finished;
+                db.execute("UPDATE jobs SET status=?,attempts=3,finished_at=12,out_path='saved' WHERE id<3", [status.key()])?;
+                for id in [1, 2] {
+                    app.committed(&db, id, status, None)?;
+                }
+                app.refresh(&db, true, false)?;
+                app.view.focus = if session {
+                    Panel::Recent(status)
+                } else {
+                    Panel::State(status)
+                };
+                send(&mut app, &mut db, Enter)?;
+                type_text(&mut app, &mut db, "vjvul")?;
+                send(&mut app, &mut db, Enter)?;
+                assert_eq!(app.view.summary.pending, 3);
+                assert_eq!(app.view.recent[&status].total, 0);
+                assert_eq!(app.view.page.total, 0);
+                for id in [1, 2] {
+                    let row = Row::load(&db, id)?;
+                    assert_eq!(row.attempts, 0);
+                    assert_eq!(row.out.as_deref(), Some("saved"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_offscreen_mark_cancels_entire_confirmation() -> Result<()> {
+        let (mut app, mut db) = fixture()?;
+        app.view.end = End::Finished;
+        app.view.height = 9;
+        app.view.width = 35;
+        type_text(&mut app, &mut db, "4vjvul")?;
+        assert_eq!(app.view.page.offset, 1);
+        db.execute("UPDATE jobs SET attempts=attempts+1 WHERE id=1", [])?;
+        assert!(db::change(&mut db, &app.view.marked, Failed, false, 60.).is_err());
+        app.refresh(&db, true, false)?;
+        assert!(app.view.confirm.is_none() && app.view.marked.is_empty());
+        assert_eq!(app.view.summary.failed, 2);
+        Ok(())
+    }
+
+    #[test]
     fn search_follows_visible_order_and_scope() -> Result<()> {
         use KeyCode::*;
         let (mut app, mut db) = fixture()?;
@@ -972,7 +1117,7 @@ mod tests {
         app.load(&db, 0, None, false)?;
         let previous = app.view.row().unwrap().clone();
         db.execute("UPDATE jobs SET attempts=attempts+1 WHERE id=1", [])?;
-        assert!(db::change(&mut db, &previous, Failed, false, 60.).is_err());
+        assert!(db::change(&mut db, &[previous], Failed, false, 60.).is_err());
         db.execute("UPDATE jobs SET status='pending' WHERE id=1", [])?;
         app.refresh(&db, true, false)?;
         assert_eq!(app.view.row().unwrap().id, 2);

@@ -144,6 +144,7 @@ struct View {
     state_col: usize,
     prefix: bool,
     reordering: bool,
+    marked: Vec<Row>,
     editor: Option<edit::Editor>,
     last_search: Option<(String, bool)>,
     selection: HashMap<(Status, bool), (usize, i64)>,

@@ -92,15 +92,20 @@ impl View {
         if matches!(parent, Screen::Overview | Screen::List) {
             let mut list = vec![("Ctrl+D", "下一页"), ("Ctrl+U / Ctrl+P", "上一页")];
             if parent == Screen::Overview {
-                list.extend([("/ 或 \\", "向下或向上搜索")]);
+                list.extend([
+                    ("v", "勾选或取消一项"),
+                    ("Esc", "清空选择"),
+                    ("/ 或 \\", "向下或向上搜索"),
+                ]);
             }
             if !self.readonly
                 && self.stopping.is_empty()
                 && (parent == Screen::Overview || self.status == Status::Pending)
             {
-                list.push(("Enter → j/k", "移动待处理任务"));
-                list.push(("Enter", "结束调序"));
-                list.push(("Esc", "结束调序"));
+                list.push(("Enter → j/k", "合并选中项并整体移动"));
+                list.push(("调序中", "可翻页或移到首尾"));
+                list.push(("Enter", "确认调序并清空选择"));
+                list.push(("Esc", "退出调序并保留选择"));
             }
             if parent == Screen::Overview && !self.readonly && self.stopping.is_empty() {
                 list.extend([("s", "跳过待处理项"), ("u", "重新入队")]);

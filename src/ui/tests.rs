@@ -154,6 +154,83 @@ fn overview_shows_only_the_latest_denoise_bar() {
 }
 
 #[test]
+fn overview_only_interrupt_and_contextual_shortcuts() {
+    let mut v = fixture();
+    let ctrl = |v: &mut View, c| v.key(KeyEvent::new(Char(c), KeyModifiers::CONTROL));
+    assert_eq!(press(&mut v, Char('q')), Intent::None);
+    assert_eq!(press(&mut v, Char('Q')), Intent::None);
+    assert_eq!(ctrl(&mut v, 'c'), Intent::Interrupt);
+    press(&mut v, Char('z'));
+    assert_eq!(v.screen, Screen::Detail(Panel::File));
+    assert_eq!(ctrl(&mut v, 'c'), Intent::None);
+    press(&mut v, Char('z'));
+    assert_eq!(v.screen, Screen::Overview);
+    press(&mut v, Char('?'));
+    let help = frame(&mut v, 80, 24, "help");
+    for key in [
+        "快捷键帮助",
+        "当前页面",
+        "列表操作",
+        "Ctrl+D",
+        "Ctrl+P",
+        "勾选",
+        "展开详情",
+        "Ctrl+C",
+    ] {
+        assert!(help.contains(key), "{key}\n{help}");
+    }
+    assert!(!help.contains("做完后停"));
+    assert_eq!(ctrl(&mut v, 'c'), Intent::None);
+    press(&mut v, Char('?'));
+    press(&mut v, Char('1'));
+    v.page = page(&(1..=40).collect::<Vec<_>>());
+    v.width = 80;
+    v.height = 24;
+    let step = render::page_size(v.width, v.height);
+    assert_eq!(ctrl(&mut v, 'd'), Intent::Select(step));
+    v.page.selected = step;
+    for key in ['p', 'u'] {
+        assert_eq!(ctrl(&mut v, key), Intent::Select(0));
+    }
+    v.page.selected = 0;
+    press(&mut v, Char('v'));
+    let marked = frame(&mut v, 80, 24, "marked");
+    assert!(
+        marked.contains("已选1项") && marked.contains(">*"),
+        "{marked}"
+    );
+    press(&mut v, Char('z'));
+    assert_eq!(v.screen, Screen::Item);
+    press(&mut v, Char('z'));
+    assert_eq!(v.screen, Screen::List);
+    assert_eq!(v.marked.len(), 1);
+    press(&mut v, Char('?'));
+    let help = frame(&mut v, 80, 24, "list-help");
+    assert!(
+        help.contains("批量调序") && help.contains("批量跳过") && !help.contains("Ctrl+C"),
+        "{help}"
+    );
+    v.mono = true;
+    frame(&mut v, 26, 8, "");
+    assert!(v.max_scroll > 0);
+    press(&mut v, Esc);
+    press(&mut v, Esc);
+    assert!(v.marked.is_empty());
+    assert_eq!(ctrl(&mut v, 'c'), Intent::None);
+    press(&mut v, Char('s'));
+    assert!(v.confirm.is_some());
+    assert_eq!(ctrl(&mut v, 'c'), Intent::None);
+    press(&mut v, Esc);
+    press(&mut v, Char('e'));
+    assert_eq!(ctrl(&mut v, 'c'), Intent::None);
+    ctrl(&mut v, 'u');
+    assert!(v.editor.as_ref().unwrap().text.is_empty());
+    press(&mut v, Esc);
+    press(&mut v, Esc);
+    assert_eq!(ctrl(&mut v, 'c'), Intent::Interrupt);
+}
+
+#[test]
 fn failed_log_ignores_horizontal_keys_and_live_offset() {
     let mut v = fixture();
     v.status = Failed;
