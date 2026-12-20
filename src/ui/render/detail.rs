@@ -73,11 +73,16 @@ impl View {
     }
 }
 
-fn job(row: &Row) -> String {
-    let size = size_label(row.size);
+fn job(row: &Row, status: Status) -> String {
+    let size = size_label(row.display_size(status));
+    let kind = if status == Status::Done {
+        format!("输出，输入 {}", size_label(row.size))
+    } else {
+        "输入文件".into()
+    };
     let start = time(row.start);
     format!(
-        "序号 #{}  番号 {}\n文件大小 {size}（扫描时的输入文件）  处理次数 {}（含本次，自动重试会增加）\n开始时间 {start}",
+        "序号 #{}  番号 {}\n文件大小 {size}（{kind}）  处理次数 {}（含本次，自动重试会增加）\n开始时间 {start}",
         row.id, number(&row.src), row.attempts
     )
 }
@@ -102,7 +107,7 @@ impl View {
         let Some(row) = self.row() else {
             return "暂无任务".into();
         };
-        let mut text = job(row);
+        let mut text = job(row, self.status);
         let reason = row.error.as_deref().unwrap_or("未记录");
         let out = row.out.as_deref().unwrap_or("未记录");
         let src = &row.src;
@@ -268,7 +273,7 @@ impl View {
                 let row = &c.row;
                 format!(
                     "{}\n{}\n{}\n操作命令  {}",
-                    job(row),
+                    job(row, Status::Running),
                     stage(row),
                     paths(row),
                     c.command
@@ -276,10 +281,16 @@ impl View {
             }
             _ => return,
         };
-        let lines = text
+        let mut lines = text
             .split('\n')
             .flat_map(|s| wrap(s, area.width))
+            .map(Line::from)
             .collect::<Vec<_>>();
+        if self.screen == Screen::Item && self.status == Status::Done {
+            if let Some(change) = self.row().and_then(change_span) {
+                lines.insert(0, Line::from(vec!["体积变化 ".into(), change]));
+            }
+        }
         self.max_scroll = lines.len().saturating_sub(area.height as usize);
         self.scroll = self.scroll.min(self.max_scroll);
         for (line, r) in lines.into_iter().skip(self.scroll).zip(area.rows()) {

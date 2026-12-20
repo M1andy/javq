@@ -23,7 +23,7 @@ fn compact_item(status: Status, row: &Row) -> String {
         "{result}\n输入  {}\n#{}  {}  处理 {} 次\n开始时间  {}",
         row.src,
         row.id,
-        size_label(row.size),
+        size_label(row.display_size(status)),
         row.attempts,
         time(row.start)
     )
@@ -59,7 +59,12 @@ impl View {
         } else {
             0
         };
-        let namew = 12.min((area.width as usize).saturating_sub(2 + head_width + idw + 3));
+        let width = area.width as usize;
+        // Align the path column across all recent panels.
+        let show_change = status == Status::Done || self.screen == Screen::Overview;
+        let size_width = if show_change { 19 } else { 9 };
+        let reserved = if height == 1 { size_width + 6 } else { 0 };
+        let namew = 12.min(width.saturating_sub(2 + head_width + idw + 3 + reserved));
         let mut remaining = area;
         for (i, row) in page.rows.iter().enumerate() {
             let (record, rest) = split(remaining, height);
@@ -103,24 +108,41 @@ impl View {
             };
             if height == 2 {
                 f.render_widget(line, r);
-                f.render_widget(
-                    format!(
-                        "{note}{}",
-                        ellipsis(path, (area.width as usize).saturating_sub(note.width()))
-                    )
-                    .fg(FG),
-                    next,
-                );
+                line = Line::default();
             } else {
                 line.push_span(
                     format!("{} │ ", " ".repeat(namew.saturating_sub(name.width()))).fg(divider),
                 );
-                line.push_span(note.fg(ORANGE));
-                line.push_span(
-                    ellipsis(path, (area.width as usize).saturating_sub(line.width())).fg(FG),
-                );
-                f.render_widget(line, r);
             }
+            let size = size_label(row.display_size(status));
+            if height == 1 {
+                line.push_span(" ".repeat(9usize.saturating_sub(size.width())));
+            }
+            line.push_span(size.fg(FG));
+            if show_change {
+                let change = if status == Status::Done {
+                    change_span(row)
+                } else {
+                    None
+                };
+                if let Some(change) = change {
+                    let gap = if height == 1 {
+                        10usize.saturating_sub(change.width()).max(1)
+                    } else {
+                        1
+                    };
+                    line.push_span(" ".repeat(gap));
+                    line.push_span(change);
+                } else if height == 1 {
+                    line.push_span(" ".repeat(10));
+                }
+            }
+            if line.width() + 3 < width {
+                line.push_span(" │ ".fg(divider));
+                line.push_span(note.fg(ORANGE));
+                line.push_span(ellipsis(path, width.saturating_sub(line.width())).fg(FG));
+            }
+            f.render_widget(line, if height == 2 { next } else { r });
             if selected {
                 let style = if self.mono {
                     Style::new().reversed()
@@ -173,6 +195,59 @@ impl View {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, style::Modifier, Terminal};
+
+    #[test]
+    fn rows_show_input_or_output_and_signed_colored_changes() {
+        let mut view = View {
+            screen: Screen::List,
+            page: Page {
+                rows: vec![Row {
+                    id: 1,
+                    src: "ABC-001.mp4".into(),
+                    size: Some(3_000_000),
+                    out_size: Some(2_000_000),
+                    ..Default::default()
+                }],
+                total: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for width in [26, 49, 50, 80, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            for (status, bytes, label, change, color) in [
+                (Status::Pending, Some(2_000_000), "3.0 MB", "", FG),
+                (Status::Running, Some(2_000_000), "3.0 MB", "", FG),
+                (Status::Skipped, Some(2_000_000), "3.0 MB", "", FG),
+                (Status::Failed, Some(2_000_000), "3.0 MB", "", FG),
+                (Status::Done, Some(2_000_000), "2.0 MB", "-33.33%", GREEN),
+                (Status::Done, Some(4_000_000), "4.0 MB", "+33.33%", RED),
+                (Status::Done, Some(3_000_000), "3.0 MB", "+0.00%", RED),
+                (Status::Done, Some(0), "0 B", "-100.00%", GREEN),
+                (Status::Done, None, "未 知", "", FG),
+            ] {
+                view.status = status;
+                view.page.rows[0].out_size = bytes;
+                let frame = terminal.draw(|f| view.draw(f)).unwrap();
+                let w = width as usize;
+                let cells = &frame.buffer.content[2 * w..4 * w];
+                let text: String = cells.iter().map(|c| c.symbol()).collect();
+                assert!(text.contains(label), "{width} {text}");
+                if change.is_empty() {
+                    assert!(!text.contains('%'));
+                } else {
+                    let colored: String = cells
+                        .iter()
+                        .filter(|c| c.fg == color)
+                        .map(|c| c.symbol())
+                        .collect();
+                    assert!(colored.contains(change), "{width} {text}");
+                }
+            }
+        }
+        assert!(size_change(Some(0), Some(42)).is_none());
+        assert!(size_change(None, Some(42)).is_none());
+    }
 
     #[test]
     fn list_split_and_cursor_match_pagination() {

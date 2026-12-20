@@ -317,22 +317,35 @@ impl Dashboard {
     fn previews(&mut self, manual: bool) {
         let v = &mut self.view;
         let data = self.data.as_mut().unwrap();
-        let rows = match v.screen {
+        match v.screen {
             Screen::Overview => {
-                let limit = v.visible_lines(Panel::Recent(Status::Pending))
-                    / if v.width < 50 { 2 } else { 1 };
-                let rows = &mut v.recent.entry(Status::Pending).or_default().rows;
-                let n = limit.min(rows.len());
-                &mut rows[..n]
+                let stride = if v.width < 50 { 2 } else { 1 };
+                let limits: HashMap<_, _> = v
+                    .recent
+                    .keys()
+                    .map(|&s| (s, v.visible_lines(Panel::Recent(s)) / stride))
+                    .collect();
+                data.verify(
+                    v.recent.iter_mut().flat_map(|(&s, page)| {
+                        page.rows
+                            .iter_mut()
+                            .take(limits[&s])
+                            .map(move |row| (s, row))
+                    }),
+                    manual,
+                );
             }
-            Screen::List if v.status == Status::Pending => &mut v.page.rows[..],
-            Screen::Item if v.status == Status::Pending => {
+            Screen::List | Screen::Item => {
                 let index = v.page.selected.saturating_sub(v.page.offset);
-                v.page.rows.get_mut(index..=index).unwrap_or_default()
+                let rows = if v.screen == Screen::List {
+                    &mut v.page.rows[..]
+                } else {
+                    v.page.rows.get_mut(index..=index).unwrap_or_default()
+                };
+                data.verify(rows.iter_mut().map(|row| (v.status, row)), manual);
             }
-            _ => &mut [],
-        };
-        data.verify(rows, manual);
+            _ => data.verify([], manual),
+        }
         if let Some(editor) = &mut v.editor {
             editor.prefill(v.page.row().and_then(|row| row.preview.as_deref()));
         }

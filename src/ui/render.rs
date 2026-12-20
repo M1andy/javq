@@ -1,3 +1,4 @@
+use super::list::{size_change, size_label};
 use super::*;
 use crate::data::{number, Page, Row, Status};
 use crate::db::Summary;

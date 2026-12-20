@@ -194,6 +194,23 @@ fn pending_search_edit_and_reorder() {
 }
 
 #[test]
+fn finished_output_size_and_change() {
+    if !isolated("finished_output_size_and_change") {
+        return;
+    }
+    let f = Fixture::new("shrink");
+    let mut a = app(&f, &["run", "--max", "1"]);
+    until(|| screen().contains("已达处理上限"));
+    keys("3");
+    until(|| screen().contains("2.0B-50.00%"));
+    keys("z");
+    until(|| screen().contains("体积变化-50.00%"));
+    keys("\u{1b}1");
+    until(|| screen().contains("4.0B") && !screen().contains("-50.00%"));
+    exit(&mut a, "q", 0);
+}
+
+#[test]
 fn batch_and_help() {
     if !isolated("batch_and_help") {
         return;

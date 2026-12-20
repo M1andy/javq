@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS jobs(
     src_size    INTEGER,
     src_mtime   REAL,
     out_path    TEXT,
+    out_size    INTEGER,
     custom_output_key TEXT,
     queue_order INTEGER,
     status      TEXT NOT NULL DEFAULT 'pending'

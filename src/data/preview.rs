@@ -7,9 +7,10 @@ use std::thread;
 use crate::config::Config;
 use crate::scan::{resume, Rules};
 
-use super::Row;
+use super::{file_size, Row, Status};
 
 struct Request {
+    status: Status,
     src: String,
     saved: Option<String>,
     custom: bool,
@@ -17,12 +18,13 @@ struct Request {
     start: Option<f64>,
     modified: Option<f64>,
     size: Option<u64>,
-    result: OnceLock<Output>,
+    result: OnceLock<(Option<u64>, Output)>,
 }
 
 impl Request {
-    fn matches(&self, row: &Row) -> bool {
-        self.src == row.src
+    fn matches(&self, status: Status, row: &Row) -> bool {
+        self.status == status
+            && self.src == row.src
             && self.saved == row.out
             && self.custom == row.custom_output
             && self.attempts == row.attempts
@@ -66,7 +68,17 @@ impl Previews {
             .spawn(move || {
                 for pending in recv {
                     if let Some(request) = pending.upgrade() {
-                        let _ = request.result.set(request.check(&rules));
+                        let size = if request.status == Status::Done {
+                            request.saved.as_deref().and_then(file_size)
+                        } else {
+                            file_size(&request.src)
+                        };
+                        let output = if request.status == Status::Pending {
+                            request.check(&rules)
+                        } else {
+                            Output(None, "")
+                        };
+                        let _ = request.result.set((size, output));
                     }
                 }
             });
@@ -80,7 +92,11 @@ impl Previews {
         self.visible.remove(&id);
     }
 
-    pub(super) fn verify(&mut self, rows: &mut [Row], force: bool) {
+    pub(super) fn verify<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = (Status, &'a mut Row)>,
+        force: bool,
+    ) {
         // Each generation owns its own result slot. Removing the last viewport
         // reference cancels queued checks and isolates any late completion,
         // even if a refresh requests the exact same ID and paths again.
@@ -88,14 +104,21 @@ impl Previews {
         if force {
             previous.clear();
         }
-        for row in rows {
+        for (status, row) in rows {
+            row.live_size = None;
+            if status == Status::Done && (row.out_size.is_some() || row.out.is_none()) {
+                continue;
+            }
             row.preview = None;
-            row.note = "核验中".into();
+            if status == Status::Pending {
+                row.note = "核验中".into();
+            }
             if !self.visible.contains_key(&row.id) {
-                let request = match previous.remove(&row.id).filter(|r| r.matches(row)) {
+                let request = match previous.remove(&row.id).filter(|r| r.matches(status, row)) {
                     Some(request) => request,
                     None => {
                         let request = Arc::new(Request {
+                            status,
                             src: row.src.clone(),
                             saved: row.out.clone(),
                             custom: row.custom_output,
@@ -119,8 +142,9 @@ impl Previews {
                 self.visible.insert(row.id, request);
             }
             let request = &self.visible[&row.id];
-            if request.matches(row) {
-                if let Some(Output(path, note)) = request.result.get() {
+            if request.matches(status, row) {
+                if let Some((size, Output(path, note))) = request.result.get() {
+                    row.live_size = *size;
                     row.preview.clone_from(path);
                     row.note = (*note).into();
                 }

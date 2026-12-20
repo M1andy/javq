@@ -85,6 +85,31 @@ impl Fixture {
 }
 
 #[test]
+fn completed_size_survives_removal_and_legacy_rows_read_the_output() {
+    let f = Fixture::new("shrink");
+    f.run(&["scan"]);
+    let src: String = f
+        .db()
+        .query_row("SELECT src_path FROM jobs WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    fs::write(src, b"12345678").unwrap();
+    f.run(&["run", "--no-scan", "--max", "1"]);
+    let out = f.job(1).2;
+    fs::remove_file(&out).unwrap();
+    let list = || f.run(&["list", "--status", "done"]);
+    let text = list();
+    assert!(text.contains("2.0 B") && text.contains("-75.00%"), "{text}");
+    assert!(!text.contains('\x1b'));
+    f.db()
+        .execute("UPDATE jobs SET out_size=NULL WHERE id=1", [])
+        .unwrap();
+    assert!(list().contains("未知"));
+    fs::write(out, b"123456789").unwrap();
+    let text = list();
+    assert!(text.contains("9.0 B") && text.contains("+12.50%"), "{text}");
+}
+
+#[test]
 fn test_scan_legacy_jellyfin_resume_and_cli() {
     let f = Fixture::new("ok");
     f.file("mix/x.mp4");

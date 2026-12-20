@@ -25,12 +25,9 @@ pub(super) fn ellipsis(text: &str, width: usize) -> String {
     out
 }
 
-pub(super) fn size_label(bytes: Option<u64>) -> String {
-    match bytes {
-        None => "未知".into(),
-        Some(0) => "0 B".into(),
-        Some(bytes) => list::size(bytes),
-    }
+pub(super) fn change_span(row: &Row) -> Option<Span<'static>> {
+    let (text, smaller) = size_change(row.size, row.display_size(Status::Done))?;
+    Some(text.fg(if smaller { GREEN } else { RED }))
 }
 
 pub(super) fn time(epoch: Option<f64>) -> String {

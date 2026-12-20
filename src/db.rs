@@ -32,6 +32,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
         ("stage", "TEXT"),
         ("stage_pct", "REAL"),
         ("stage_timings", "TEXT"),
+        ("out_size", "INTEGER"),
         ("queue_order", "INTEGER"),
         ("custom_output_key", "TEXT"),
     ] {
@@ -337,7 +338,7 @@ pub fn change(
             params![ids, now()],
         )?,
         Status::Done | Status::Failed | Status::Skipped => tx.execute(
-            "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL,
+            "UPDATE jobs SET status='pending',attempts=0,error=NULL,exit_code=NULL,finished_at=NULL,out_size=NULL,
              progress=CASE WHEN status='done' THEN 0 ELSE progress END
              WHERE id IN (SELECT value FROM json_each(?1)) AND status=?2",
             params![ids, expected.key()],
@@ -540,6 +541,7 @@ mod tests {
             .lines()
             .filter(|l| {
                 !l.trim().starts_with("stage")
+                    && !l.contains("out_size")
                     && !l.contains("queue_order")
                     && !l.contains("custom_output_key")
             })
@@ -549,6 +551,7 @@ mod tests {
         db.execute_batch("INSERT INTO jobs(id,src_path,src_key,out_path,status,attempts) VALUES(89,'A','a','saved','running',2)")?;
         migrate(&mut db)?;
         migrate(&mut db)?;
+        assert_eq!(Row::load(&db, 89)?.out_size, None);
         set(&db, "jasna_pid", &std::process::id().to_string())?;
         set(&db, "jasna_identity", "old-token")?;
         acquire(&mut db, 60.)?;

@@ -17,6 +17,7 @@ fn main() {
         "wait"=>std::thread::sleep(Duration::from_secs(25)),
         "brief"=>std::thread::sleep(Duration::from_millis(1200)),
         "fail"=>std::process::exit(7),
+        "shrink"=>std::fs::write(&args[4], b"ok").unwrap(),
         _=>{}
     }
     eprint!("LTX 4/4 compose: 100%|#| 100/100");

@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{data::Status, history};
+use crate::{
+    data::{file_size, Status},
+    history,
+};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 
@@ -201,9 +204,9 @@ impl Worker<'_> {
     }
 
     fn attempt(&mut self, job: &Job) -> Result<Outcome> {
-        if !job.src.is_file() {
+        let Some(src_size) = file_size(&job.src) else {
             return self.reject(job, "skipped", "源文件不存在");
-        }
+        };
         let (out, existing) = self
             .rules
             .output(&job.src, job.out.as_deref(), job.custom_output)?;
@@ -242,10 +245,10 @@ impl Worker<'_> {
                 return Ok(Outcome::Interrupted);
             }
             let changed = tx.execute(
-                "UPDATE jobs SET status='running',started_at=?,out_path=?,attempts=attempts+1,
+                "UPDATE jobs SET status='running',started_at=?,out_path=?,src_size=?,out_size=NULL,attempts=attempts+1,
                  progress=0,stage=NULL,stage_pct=NULL,stage_timings=NULL,last_line=NULL,
                  error=NULL,exit_code=NULL,finished_at=NULL WHERE id=? AND status='pending'",
-                params![a.start, a.output, job.id],
+                params![a.start, a.output, src_size, job.id],
             )?;
             if changed == 0 {
                 return Ok(Outcome::Changed);
@@ -293,6 +296,12 @@ impl Worker<'_> {
             }
             result
         })();
+        // Probe the finished file before taking the database write lock.
+        let out_size = if matches!(result, Ok((0, false))) {
+            file_size(&out)
+        } else {
+            None
+        };
         let mut tracker = tracker.lock().unwrap_or_else(|err| err.into_inner());
         tracker.finish();
         let tx = self.db.transaction()?;
@@ -303,8 +312,8 @@ impl Worker<'_> {
                 tx.execute(
                     "UPDATE jobs SET status='done',progress=100,
                      stage_pct=CASE WHEN stage IS NOT NULL THEN 100 END,
-                     stage_timings=?,exit_code=0,finished_at=? WHERE id=?",
-                    params![tracker.timings(), db::now(), job.id],
+                     stage_timings=?,exit_code=0,finished_at=?,out_size=? WHERE id=?",
+                    params![tracker.timings(), db::now(), out_size, job.id],
                 )?;
                 self.ui.notice(&format!("完成 #{}", job.id));
                 Outcome::Done

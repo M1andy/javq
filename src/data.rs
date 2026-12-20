@@ -95,11 +95,22 @@ pub fn number(src: &str) -> String {
     }
 }
 
+pub fn file_size(path: impl AsRef<Path>) -> Option<u64> {
+    path.as_ref()
+        .metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+}
+
 #[derive(Default, Clone)]
 pub struct Row {
     pub id: i64,
     pub src: String,
     pub size: Option<u64>,
+    pub out_size: Option<u64>,
+    // Background metadata checks must not change the persisted attempt identity.
+    pub live_size: Option<u64>,
     pub modified: Option<f64>,
     pub out: Option<String>,
     pub custom_output: bool,
@@ -116,9 +127,17 @@ pub struct Row {
 
 const FIELDS: &str = "id,src_path,src_size,NULLIF(out_path,''),attempts,started_at,
     finished_at,error,exit_code,progress,stage,stage_pct,last_line,src_mtime,
-    custom_output_key IS NOT NULL,queue_order";
+    custom_output_key IS NOT NULL,queue_order,out_size";
 
 impl Row {
+    pub fn display_size(&self, status: Status) -> Option<u64> {
+        if status == Status::Done {
+            self.out_size.or(self.live_size)
+        } else {
+            self.live_size.or(self.size)
+        }
+    }
+
     // Ignore progress and asynchronous preview updates. A new attempt under
     // the same ID must never inherit an earlier destructive confirmation.
     pub fn same_attempt(&self, other: &Self) -> bool {
@@ -127,6 +146,7 @@ impl Row {
             && self.out == other.out
             && self.custom_output == other.custom_output
             && self.size == other.size
+            && self.out_size == other.out_size
             && self.modified == other.modified
             && self.attempts == other.attempts
             && self.start == other.start
@@ -169,6 +189,7 @@ impl Row {
             id: r.get(0)?,
             src: r.get(1)?,
             size: r.get(2)?,
+            out_size: r.get(16)?,
             modified: r.get(13)?,
             custom_output: r.get(14)?,
             queue_order: r.get(15)?,
@@ -390,7 +411,11 @@ impl Data {
         Ok(page)
     }
 
-    pub fn verify(&mut self, rows: &mut [Row], force: bool) {
+    pub fn verify<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = (Status, &'a mut Row)>,
+        force: bool,
+    ) {
         self.previews.verify(rows, force);
     }
 }
@@ -572,6 +597,45 @@ mod tests {
     }
 
     #[test]
+    fn visible_sizes_follow_status_without_changing_attempts() -> Result<()> {
+        use Status::*;
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("sample.mp4");
+        let out = dir.path().join("result.mp4");
+        fs::write(&src, "input")?;
+        fs::write(&out, "ok")?;
+        let original = Row {
+            id: 1,
+            src: src.display().to_string(),
+            out: Some(out.display().to_string()),
+            size: Some(77),
+            ..Default::default()
+        };
+        let mut row = original.clone();
+        let mut data = Data::new(&config());
+        for status in [Pending, Running, Done, Failed, Skipped] {
+            let start = Instant::now();
+            loop {
+                data.verify([(status, &mut row)], false);
+                if row.live_size.is_some() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                row.display_size(status),
+                Some(if status == Done { 2 } else { 5 })
+            );
+            assert!(original.same_attempt(&row));
+        }
+        row.out_size = Some(3);
+        data.verify([(Done, &mut row)], true);
+        assert_eq!(row.display_size(Done), Some(3));
+        Ok(())
+    }
+
+    #[test]
     fn verify_saved_and_compatible_outputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("DASS-007.mp4");
@@ -591,12 +655,12 @@ mod tests {
         };
         let mut data = Data::new(&config());
         for (path, exists) in [(&saved, true), (&other, true), (&saved, false)] {
-            data.verify(&mut page.rows, true);
+            data.verify(page.rows.iter_mut().map(|r| (Status::Pending, r)), true);
             let start = Instant::now();
             while page.row().unwrap().preview.is_none() {
                 assert!(start.elapsed() < Duration::from_secs(3));
                 std::thread::sleep(Duration::from_millis(5));
-                data.verify(&mut page.rows, false);
+                data.verify(page.rows.iter_mut().map(|r| (Status::Pending, r)), false);
             }
             let r = page.row().unwrap();
             assert_eq!(r.preview.as_ref().unwrap(), &path.display().to_string());
@@ -608,7 +672,7 @@ mod tests {
         }
         // Leave the viewport, create a compatible product, then re-enter
         // without an explicit refresh. The cached prediction is no longer valid.
-        data.verify(&mut [], false);
+        data.verify([], false);
         fs::write(&other, "new")?;
         // Explicitly choosing the same saved path must invalidate the old
         // compatible-name prediction, even if the path text is unchanged.
@@ -616,7 +680,7 @@ mod tests {
             page.rows[0].custom_output = custom;
             let start = Instant::now();
             loop {
-                data.verify(&mut page.rows, false);
+                data.verify(page.rows.iter_mut().map(|r| (Status::Pending, r)), false);
                 if page.rows[0].preview.is_some() {
                     break;
                 }
@@ -629,7 +693,7 @@ mod tests {
         page.rows[0].out = Some(dir.path().display().to_string());
         let start = Instant::now();
         loop {
-            data.verify(&mut page.rows, false);
+            data.verify(page.rows.iter_mut().map(|r| (Status::Pending, r)), false);
             if page.rows[0].note == "暂不可用" {
                 break;
             }
