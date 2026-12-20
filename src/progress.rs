@@ -7,9 +7,8 @@ use std::time::Instant;
 use regex::Regex;
 use rusqlite::Connection;
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[^\[\]]|[\x00-\x1f\x7f-\x9f]").unwrap()
-});
+use crate::text::clean;
+
 static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:install(?:ation|ing)?|verif(?:y|ying|ied|ication)|check(?:ing|ed)?|download(?:ing)?|extract(?:ing)?|unpack(?:ing)?|speed\s+test|error|exception|traceback|failed|failure|fatal|invalid|missing|warning|warn|denied)\b").unwrap()
 });
@@ -32,10 +31,6 @@ const STAGES: [&str; 6] = [
     "LTX 4/4 compose",
 ];
 const WEIGHTS: [f64; 6] = [0.01, 0.02, 0.0485, 0.1067, 0.6499, 0.1649];
-
-pub fn clean(s: &str) -> String {
-    ANSI.replace_all(s, "").into_owned()
-}
 
 struct Parsed {
     stage: String,

@@ -13,8 +13,9 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use crate::config::{command_line, Config};
 use crate::db::{self, Job};
 use crate::platform::{self, Group, INTERRUPTS};
-use crate::progress::{self, clean, Progress, Tracker};
+use crate::progress::{self, Progress, Tracker};
 use crate::scan::{resume, Rules};
+use crate::text::clean;
 use crate::ui::{Dashboard, End};
 use crate::Run;
 

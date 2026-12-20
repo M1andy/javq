@@ -13,8 +13,8 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 use crate::config::Config;
 use crate::platform::Group;
-use crate::progress::clean;
 use crate::scan::Rules;
+use crate::text::clean;
 
 pub fn pack(out: Option<PathBuf>, force: bool) -> Result<()> {
     let folder = format!("javq-{}", env!("CARGO_PKG_VERSION"));

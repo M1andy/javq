@@ -103,9 +103,7 @@ impl Dashboard {
             self.view.arg = 0;
             self.view.yank_until = None;
             self.view.offsets.retain(|panel, _| *panel == Panel::Queue);
-            if !self.view.contains(Screen::Disk) {
-                self.view.horizontal = 0;
-            }
+            self.view.horizontal = 0;
             let per_attempt = |screen: Screen| {
                 matches!(
                     screen,
@@ -404,8 +402,14 @@ impl Dashboard {
         }
         if v.screen == Screen::Disk {
             if let Some(r) = &mut self.reader {
-                match r.page(v.disk_anchor, limit) {
-                    Ok(Some(lines)) => v.disk = lines,
+                let width = v.width.saturating_sub(4).max(1) as u16;
+                match r.page(v.disk_anchor, limit, width) {
+                    Ok(Some(lines)) => {
+                        if v.disk_anchor.is_some() {
+                            v.disk_anchor = Some(lines.first);
+                        }
+                        v.disk = lines;
+                    }
                     Err(e) => v.disk_error = Some(e),
                     _ => {}
                 }

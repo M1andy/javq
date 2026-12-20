@@ -5,6 +5,7 @@ mod history;
 mod platform;
 mod progress;
 mod scan;
+mod text;
 mod tools;
 mod ui;
 mod worker;

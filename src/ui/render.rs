@@ -1,7 +1,7 @@
 use super::*;
 use crate::data::{number, Page, Row, Status};
 use crate::db::Summary;
-use crate::progress::clean;
+use crate::text::{clean, wrap};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};

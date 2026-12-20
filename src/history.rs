@@ -15,7 +15,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
 };
 
-use crate::progress::{clean, Lines, Splitter};
+use crate::progress::{Lines, Splitter};
+use crate::text::wrap;
 
 type FileId = (u32, u32, u32);
 
@@ -93,7 +94,9 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
 struct Index {
     path: PathBuf,
     file: FileId,
-    offsets: Vec<u64>,
+    // Byte offset and first screen row for each block of logical lines.
+    offsets: Vec<(u64, usize)>,
+    width: u16,
     total: usize,
     end: u64,
 }
@@ -140,6 +143,7 @@ impl Index {
         attempts: u32,
         start: Option<f64>,
         segment: Option<Segment>,
+        width: u16,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         let expected = start
@@ -159,11 +163,13 @@ impl Index {
             path,
             file: id,
             offsets: vec![],
+            width,
             total: 0,
             end,
         };
         let mut matches = 0;
         let mut inside = false;
+        let mut logical = 0usize;
         scan(
             &mut file,
             begin,
@@ -185,10 +191,11 @@ impl Index {
                     }
                 }
                 if inside && matches == 1 {
-                    if index.total.is_multiple_of(STRIDE) {
-                        index.offsets.push(offset);
+                    if logical.is_multiple_of(STRIDE) {
+                        index.offsets.push((offset, index.total));
                     }
-                    index.total += 1;
+                    index.total += wrap(&String::from_utf8_lossy(line), width).len();
+                    logical += 1;
                 }
             },
             || false,
@@ -198,7 +205,11 @@ impl Index {
         Ok(index)
     }
 
-    fn page(&self, (anchor, limit): Request, cancelled: &AtomicBool) -> Result<Lines> {
+    fn page(
+        &self,
+        (anchor, limit): (Option<usize>, usize),
+        cancelled: &AtomicBool,
+    ) -> Result<Lines> {
         let mut file = read_file(&self.path)?;
         ensure!(identity(&file)? == self.file, "日志文件已被替换");
         ensure!(file.metadata()?.len() >= self.end, "日志文件已被截短");
@@ -206,20 +217,28 @@ impl Index {
         let first = anchor.unwrap_or(tail).min(self.total.saturating_sub(1));
         let mut rows = Vec::new();
         if limit > 0 {
-            let block = first / STRIDE;
-            let mut number = block * STRIDE;
+            let block = self.offsets.partition_point(|&(_, row)| row <= first) - 1;
+            let (offset, mut number) = self.offsets[block];
             let full = std::cell::Cell::new(false);
             scan(
                 &mut file,
-                self.offsets[block],
+                offset,
                 self.end,
                 cancelled,
                 |_, line, _| {
-                    if number >= first && rows.len() < limit {
-                        rows.push(clean(&String::from_utf8_lossy(line)).into());
-                        full.set(rows.len() == limit);
+                    if full.get() {
+                        return;
                     }
-                    number += 1;
+                    for part in wrap(&String::from_utf8_lossy(line), self.width) {
+                        if number >= first {
+                            rows.push(part.into());
+                            if rows.len() == limit {
+                                full.set(true);
+                                break;
+                            }
+                        }
+                        number += 1;
+                    }
                 },
                 || full.get(),
             )?;
@@ -233,7 +252,7 @@ impl Index {
     }
 }
 
-type Request = (Option<usize>, usize);
+type Request = (Option<usize>, usize, u16);
 type Reply = Result<Lines, String>;
 
 /// 每个详情只持有一个 Reader。关闭或切换时取消索引并丢弃尚未送达的页。
@@ -259,12 +278,39 @@ impl Reader {
         let worker = thread::Builder::new()
             .name("javq-history".into())
             .spawn(move || {
-                let index = Index::build(path, attempts, start, segment, &cancel);
-                for request in requests {
-                    let reply = match &index {
-                        Ok(index) => index.page(request, &cancel).map_err(|e| e.to_string()),
-                        Err(err) => Err(err.to_string()),
-                    };
+                let mut index: Option<Index> = None;
+                let mut segment = segment;
+                for (anchor, limit, width) in requests {
+                    if index.as_ref().is_none_or(|i| i.width != width) {
+                        match Index::build(
+                            path.clone(),
+                            attempts,
+                            start,
+                            segment.clone(),
+                            width,
+                            &cancel,
+                        ) {
+                            Ok(next) => {
+                                // Resizing must keep the same attempt even if
+                                // another worker has since appended to the file.
+                                segment = Some(Segment {
+                                    file: next.file,
+                                    start: next.offsets[0].0,
+                                    end: next.end,
+                                });
+                                index = Some(next);
+                            }
+                            Err(err) => {
+                                let _ = replies.send(Err(err.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    let reply = index
+                        .as_ref()
+                        .unwrap()
+                        .page((anchor, limit), &cancel)
+                        .map_err(|e| e.to_string());
                     if replies.send(reply).is_err() {
                         break;
                     }
@@ -281,8 +327,13 @@ impl Reader {
     }
 
     /// 最多一个未完成请求，键盘连发只保留目标页，不排队读取中间页。
-    pub fn page(&mut self, anchor: Option<usize>, limit: usize) -> Result<Option<Lines>, String> {
-        let wanted = (anchor, limit);
+    pub fn page(
+        &mut self,
+        anchor: Option<usize>,
+        limit: usize,
+        width: u16,
+    ) -> Result<Option<Lines>, String> {
+        let wanted = (anchor, limit, width);
         if let Some(key) = self.pending {
             match self.receive.try_recv() {
                 Ok(Ok(lines)) if key == wanted => {
@@ -319,12 +370,46 @@ impl Drop for Reader {
 mod tests {
     use super::*;
     #[test]
+    fn wrapped_rows_are_pageable_across_sparse_blocks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("long.log");
+        let time = 1_700_000_000.;
+        let (mut file, _) = append(&path, 1, time)?;
+        let mut expected = header(1, time).unwrap();
+        for i in 0..STRIDE + 3 {
+            let text = format!("第{i}行  {}", "中文e\u{301}".repeat(7));
+            writeln!(file, "\x1b[32m{text}\x1b[0m")?;
+            expected.push_str(&text);
+        }
+        let last = "尾".repeat(400) + "END";
+        writeln!(file, "{last}")?;
+        expected.push_str(&last);
+        drop(file);
+        let cancelled = AtomicBool::new(false);
+        for width in [21, 80] {
+            let index = Index::build(path.clone(), 1, Some(time), None, width, &cancelled)?;
+            let mut actual = String::new();
+            for start in (0..index.total).step_by(9) {
+                let page = index.page((Some(start), 9), &cancelled)?;
+                for row in page.rows {
+                    assert!(unicode_width::UnicodeWidthStr::width(row.as_ref()) <= width as usize);
+                    actual.push_str(&row);
+                }
+            }
+            assert_eq!(actual, expected);
+            let end = index.page((None, 3), &cancelled)?;
+            assert!(end.rows.join("").ends_with("END"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn attempt_boundaries_and_ambiguity() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("42.log");
         let time = 1_700_000_000.;
         let cancelled = AtomicBool::new(false);
-        let build = |mark| Index::build(path.clone(), 2, Some(time), mark, &cancelled);
+        let build = |mark| Index::build(path.clone(), 2, Some(time), mark, 1024, &cancelled);
         assert!(build(None).is_err());
         for sec in [time - 1., time, time + 1.] {
             let (mut file, _) = append(&path, 2, sec)?;

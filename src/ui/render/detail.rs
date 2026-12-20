@@ -189,6 +189,10 @@ impl View {
             f.render_widget(msg.fg(LABEL), content);
         }
         for (r, line) in content.rows().zip(&lines.rows) {
+            if disk {
+                f.render_widget(line.as_ref(), r);
+                continue;
+            }
             let offset = self
                 .horizontal
                 .min(line.width().saturating_sub(r.width as usize));

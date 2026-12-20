@@ -251,7 +251,7 @@ impl View {
                 add("G", "底部")
             }
         }
-        if self.screen == Detail(Live) || (self.screen == Disk && self.disk_error.is_none()) {
+        if self.screen == Detail(Live) {
             add("h/l", "横向滚动")
         }
         if command && available {
@@ -347,7 +347,7 @@ impl View {
             field: self.field,
         });
         self.screen = screen;
-        if matches!(screen, Disk | Detail(Live)) {
+        if screen == Detail(Live) {
             self.horizontal = 0
         }
         self.scroll = if let Detail(p) = screen {
@@ -561,14 +561,10 @@ impl View {
                 } else {
                     1
                 };
-                if matches!(self.screen, Detail(Live) | Disk) {
-                    let lines = if self.screen == Disk {
-                        &self.disk
-                    } else {
-                        &self.live
-                    };
+                if self.screen == Detail(Live) {
                     let stride = self.width.saturating_sub(8).max(1);
-                    let max = lines
+                    let max = self
+                        .live
                         .rows
                         .iter()
                         .map(|l| l.width())

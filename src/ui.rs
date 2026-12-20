@@ -14,7 +14,8 @@ use crate::data::{number, Data, Page, Row, Status};
 use crate::db::{self, Summary};
 use crate::history;
 use crate::platform::INTERRUPTS;
-use crate::progress::{clean, Lines, Progress, Tracker};
+use crate::progress::{Lines, Progress, Tracker};
+use crate::text::clean;
 
 mod driver;
 mod edit;

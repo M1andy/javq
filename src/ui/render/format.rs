@@ -25,25 +25,6 @@ pub(super) fn ellipsis(text: &str, width: usize) -> String {
     out
 }
 
-// Use the same grapheme boundaries as Ratatui. In particular, a long path
-// without whitespace must wrap without losing any characters or spaces.
-pub(super) fn wrap(text: &str, width: u16) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut used = 0;
-    for atom in Span::raw(clean(text)).styled_graphemes(Style::default()) {
-        let n = atom.symbol.width();
-        if used > 0 && used + n > width as usize {
-            lines.push(std::mem::take(&mut line));
-            used = 0;
-        }
-        line.push_str(atom.symbol);
-        used += n;
-    }
-    lines.push(line);
-    lines
-}
-
 pub(super) fn size_label(bytes: Option<u64>) -> String {
     match bytes {
         None => "未知".into(),

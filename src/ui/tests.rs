@@ -150,6 +150,29 @@ fn overview_shows_only_the_latest_denoise_bar() {
 }
 
 #[test]
+fn failed_log_ignores_horizontal_keys_and_live_offset() {
+    let mut v = fixture();
+    v.status = Failed;
+    v.page = page(&[97]);
+    v.screen = Screen::Disk;
+    v.horizontal = 10;
+    v.disk.rows = vec!["失败位置在行首".into(), "后续内容".into()];
+    v.disk.total = 2;
+    for key in [Char('h'), Char('l'), KeyCode::Left, KeyCode::Right] {
+        press(&mut v, key);
+        assert_eq!(v.horizontal, 10);
+    }
+    let text = frame(&mut v, 26, 9, "");
+    assert!(
+        text.contains("失败位置在行首") && text.contains("后续内容"),
+        "{text}"
+    );
+    assert!(!v.hints().iter().any(|h| h.key == "h/l"));
+    press(&mut v, Char('?'));
+    assert!(!frame(&mut v, 80, 24, "").contains("横向滚动"));
+}
+
+#[test]
 fn wrap_focus_across_rows_and_state_columns() {
     let mut v = fixture();
     for end in [End::Running, End::Finished] {
