@@ -497,6 +497,14 @@ impl Dashboard {
                 }
             }
             Intent::Quit => return Ok(true),
+            Intent::Interrupt => {
+                if self.view.end != End::Running {
+                    return Ok(true);
+                }
+                INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+                self.view.stopping = "now".into();
+                self.version = None;
+            }
             Intent::Refresh => self.refresh(db, true, false)?,
             Intent::Copy(s, label) => self.copy = Some((s, label)),
             Intent::Locate(s) => self.desktop(move || desktop::locate(&s))?,
@@ -585,7 +593,7 @@ impl Dashboard {
         remaining: Option<u32>,
         stop: &str,
         progress: Option<(i64, &Progress)>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if self.terminal.is_none() {
             if let Some((id, p)) = progress {
                 if self.last.is_none_or(|t| t.elapsed().as_secs() >= 5) {
@@ -598,7 +606,7 @@ impl Dashboard {
                     self.last = Some(Instant::now());
                 }
             }
-            return Ok(false);
+            return Ok(());
         }
         self.view.remaining = remaining;
         if self.view.stopping != stop && (self.view.stopping.is_empty() || stop == "now") {
@@ -606,7 +614,7 @@ impl Dashboard {
             self.last = None;
             self.view.stopping = stop.into();
         }
-        self.events(db)
+        self.events(db).map(|_| ())
     }
 
     // On Windows a held key may produce multiple Press events before its Release.
@@ -615,7 +623,7 @@ impl Dashboard {
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 KeyCode::Char('\u{3}')
             }
-            KeyCode::Char(c @ ('q' | 'Q' | 's' | 'u' | 'c' | 'C')) => {
+            KeyCode::Char(c @ ('q' | 'Q' | 's' | 'u' | 'c' | 'C' | 'v' | 'z' | '?')) => {
                 KeyCode::Char(c.to_ascii_lowercase())
             }
             KeyCode::Enter | KeyCode::Esc => key.code,
@@ -653,17 +661,7 @@ impl Dashboard {
             }
             match event::read()? {
                 Event::Resize(..) => resized = true,
-                Event::Key(k) if self.accept_key(k) => {
-                    if k.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(k.code, KeyCode::Char('c' | 'C'))
-                    {
-                        if k.kind == KeyEventKind::Press {
-                            INTERRUPTS.fetch_add(1, Ordering::SeqCst);
-                        }
-                    } else {
-                        keys.push(k)
-                    }
-                }
+                Event::Key(k) if self.accept_key(k) => keys.push(k),
                 _ => {}
             }
         }
@@ -677,7 +675,6 @@ impl Dashboard {
                 self.last = None;
             }
             self.view.stopping = "now".into();
-            keys.clear();
         }
         if !resized
             && !self.discard
@@ -717,6 +714,12 @@ impl Dashboard {
         }
         let mut quit = false;
         for k in keys {
+            if INTERRUPTS.load(Ordering::SeqCst) > 0
+                && !(k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('c' | 'C')))
+            {
+                continue;
+            }
             let modal = self.view.confirm.is_some();
             let intent = self.view.key(k);
             let continuing = intent == Intent::Submit(Action::Continue);
@@ -834,7 +837,7 @@ mod tests {
         }
         app.view.remaining = Some(5);
         app.refresh(&db, true, false)?;
-        type_text(&mut app, &mut db, "1?query_文件")?;
+        type_text(&mut app, &mut db, "1\\query_文件")?;
         send(&mut app, &mut db, Enter)?;
         assert_eq!(app.view.row().unwrap().id, 39);
         assert!(app.view.page.offset > 0);
@@ -868,7 +871,7 @@ mod tests {
         assert_eq!(app.view.row().unwrap().id, 4);
         type_text(&mut app, &mut db, "n")?;
         assert_eq!(app.view.row().unwrap().id, 7);
-        type_text(&mut app, &mut db, "3?影片")?;
+        type_text(&mut app, &mut db, "3\\影片")?;
         send(&mut app, &mut db, Enter)?;
         assert_eq!(app.view.row().unwrap().id, 4);
         type_text(&mut app, &mut db, "e")?;

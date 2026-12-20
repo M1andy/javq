@@ -246,6 +246,7 @@ fn command(f: &mut Frame, area: Rect, args: &[String], index: usize, mono: bool)
 
 mod detail;
 mod footer;
+mod help;
 mod overview;
 mod records;
 
@@ -291,6 +292,7 @@ impl View {
         if body.width >= 6 && body.height >= 3 {
             match self.screen {
                 Screen::Overview => self.overview(f, body),
+                Screen::Help => self.help(f, body),
                 Screen::List => self.records(f, body),
                 Screen::Detail(Panel::Live) | Screen::Disk
                     if self.disk_error.is_none() || self.screen != Screen::Disk =>

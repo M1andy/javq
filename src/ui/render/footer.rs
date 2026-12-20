@@ -6,7 +6,7 @@ fn editor_line(editor: &edit::Editor, width: usize) -> Line<'static> {
         edit::Mode::Output if editor.check.is_some() => "核验中 Esc 取消 ",
         edit::Mode::Output => "输出 ",
         edit::Mode::Search { backwards: false } => "/",
-        edit::Mode::Search { backwards: true } => "?",
+        edit::Mode::Search { backwards: true } => "\\",
     };
     let hint = if width >= 72 {
         " Enter 确定  Esc 取消  Ctrl+U 清空 "
@@ -49,7 +49,6 @@ fn editor_line(editor: &edit::Editor, width: usize) -> Line<'static> {
 fn cap(h: &Hint, mono: bool, compact: u8) -> Line<'static> {
     let label = match (compact, h.key, h.label) {
         (2, "?", _) => "",
-        (2, "q", "做完后停") => "停",
         (2, "Ctrl+C", "强制退出") => "强退",
         (2, "", "当前任务完成后退出") => "做完后停",
         (2, "", "等待保存断点") => "保存中",
@@ -165,12 +164,12 @@ impl View {
                 let mut local = hints.iter().filter(|h| !h.right).collect::<Vec<_>>();
                 if mode == 2 {
                     local.sort_by_key(|h| match h.key {
-                        "e" | "/?" | "Enter"
+                        "e" | "/\\" | "Enter"
                             if matches!(self.status, Status::Pending | Status::Done) =>
                         {
                             0
                         }
-                        "u" | "s" | "L" | "G" | "Esc" | "j/k" => 1,
+                        "z" | "u" | "s" | "L" | "Esc" | "j/k" => 1,
                         _ => 2,
                     });
                 }

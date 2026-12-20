@@ -9,6 +9,7 @@ pub(super) enum Intent {
     None,
     Refresh,
     Quit,
+    Interrupt,
     Submit(Action),
     Copy(String, &'static str),
     Locate(String),
@@ -205,7 +206,7 @@ impl View {
                             );
                         }
                         if searchable {
-                            add("/?", "正反搜索");
+                            add("/\\", "正反搜索");
                             if self.last_search.is_some() {
                                 add("n/N", "重复搜索");
                             }
@@ -260,6 +261,14 @@ impl View {
             add("yy", "复制命令");
             add("j/k", "换行");
         }
+        match self.screen {
+            Overview if available || matches!(self.focus, Queue | State(_) | Recent(_)) => {
+                add("z", "展开详情")
+            }
+            List if self.row().is_some() => add("z", "展开详情"),
+            Item | Detail(_) | Disk => add("z", "收起详情"),
+            _ => {}
+        }
         if paths && path.is_some() {
             add("y", "复制路径");
             add(
@@ -288,24 +297,29 @@ impl View {
                 right: true,
             })
         };
+        if self.screen != Help {
+            right("?", "帮助")
+        }
         if !self.stopping.is_empty() {
             if self.stopping == "now" {
                 right("", "等待保存断点");
-                right("Ctrl+C", "强制退出")
+                if self.screen == Overview {
+                    right("Ctrl+C", "强制退出")
+                }
             } else {
                 right("", "当前任务完成后退出");
-                right("Ctrl+C", "立即中断")
+                if self.screen == Overview {
+                    right("Ctrl+C", "立即中断")
+                }
             }
         } else {
             if self.readonly {
                 right("", "只读模式")
             }
-            if self.screen != Help {
-                right(if searchable { "F1" } else { "?" }, "帮助")
-            }
             if self.end == End::Running {
-                right("q", "做完后停");
-                right("Ctrl+C", "中断")
+                if self.screen == Overview {
+                    right("Ctrl+C", "中断")
+                }
             } else {
                 if self.can_continue() && self.screen != Help && self.dialog_fits() {
                     right("c", "继续处理")
@@ -316,30 +330,6 @@ impl View {
         hints
     }
 
-    pub(super) fn help(&mut self) -> String {
-        let parent = self.stack.last().map(|e| e.screen).unwrap_or_default();
-        let old = std::mem::replace(&mut self.screen, parent);
-        let mut s = String::new();
-        for h in self.hints() {
-            if h.key == "/?" {
-                s += "/    向下搜索\n?    向上搜索\n";
-            } else if !h.key.is_empty() {
-                s += &format!("{}    {}\n", h.key, h.label);
-            }
-        }
-        s+="方向键同 h/j/k/l，PageUp / PageDown 翻页\ngg / Home 首部，G / End 末尾\n1–5 全库列表，r/R 刷新";
-        if self.screen == Overview {
-            s += "\nTab / Shift+Tab 遍历栏目"
-        }
-        if self.end == End::Running && self.current.is_some() {
-            s += "\nd/D 路径与命令"
-        }
-        if self.stopping.is_empty() {
-            s += "\nq/Q 做完后停或退出完成页"
-        }
-        self.screen = old;
-        s
-    }
     pub(super) fn push(&mut self, screen: Screen) {
         self.stack.push(ReturnPoint {
             screen: self.screen,
@@ -489,12 +479,24 @@ impl View {
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Intent {
         use KeyCode::*;
-        let code = key.code;
+        let mut code = key.code;
         let gg = std::mem::take(&mut self.prefix);
         if self.editor.is_some() {
             return self.edit_key(key);
         }
-        if key.kind == KeyEventKind::Release
+        if key.modifiers == KeyModifiers::CONTROL
+            && key.kind != KeyEventKind::Release
+            && self.confirm.is_none()
+        {
+            match code {
+                Char('c' | 'C') if self.screen == Overview && key.kind == KeyEventKind::Press => {
+                    return Intent::Interrupt
+                }
+                Char('d' | 'D') if self.screen == List => code = PageDown,
+                Char('u' | 'U' | 'p' | 'P') if self.screen == List => code = PageUp,
+                _ => return Intent::None,
+            }
+        } else if key.kind == KeyEventKind::Release
             || key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -596,12 +598,13 @@ impl View {
             Char('c') if has("c") => self.prompt(Action::Continue),
             Char('r' | 'R') => return Intent::Refresh,
             Esc => self.back(),
+            F(1) | Char('?') if self.screen == Help => self.back(),
             _ if self.screen == Help => {}
-            Char('/' | '?') if has("/?") => {
+            Char('/' | '\\') if has("/\\") => {
                 self.feedback = None;
                 self.editor = Some(Editor::new(
                     Mode::Search {
-                        backwards: code == Char('?'),
+                        backwards: code == Char('\\'),
                     },
                     String::new(),
                 ));
@@ -622,6 +625,13 @@ impl View {
                 self.editor = Some(Editor::new(Mode::Output, path));
             }
             Char('i') if has("i") => self.push(Item),
+            Char('z') if has("z") && self.screen != Overview => {
+                if self.screen == List {
+                    self.push(Item)
+                } else {
+                    self.back()
+                }
+            }
             F(1) | Char('?') => self.push(Help),
             Char(d @ '1'..='5') => {
                 return self.open_list(Status::ALL[d as usize - '1' as usize], false)
@@ -653,22 +663,31 @@ impl View {
                     self.scroll = 0;
                 }
             }
-            Enter if has("Enter") => match self.screen {
-                Overview => match self.focus {
-                    State(s) => return self.open_list(s, false),
-                    Recent(s) => return self.open_list(s, true),
-                    p => {
-                        self.field = Field::Input;
-                        self.push(Detail(p))
+            Enter | Char('z') if has(if code == Enter { "Enter" } else { "z" }) => {
+                match self.screen {
+                    Overview => match self.focus {
+                        State(s) => return self.open_list(s, false),
+                        Recent(s) => return self.open_list(s, true),
+                        p => {
+                            self.field = if p == Output {
+                                Field::Output
+                            } else {
+                                Field::Input
+                            };
+                            self.push(Detail(match p {
+                                Progress | Input | Output => File,
+                                _ => p,
+                            }));
+                        }
+                    },
+                    List if self.status == Pending && has("s") => {
+                        self.feedback = None;
+                        self.reordering = true;
                     }
-                },
-                List if has("e") => {
-                    self.feedback = None;
-                    self.reordering = true;
+                    List => self.push(Item),
+                    _ => {}
                 }
-                List => self.push(Item),
-                _ => {}
-            },
+            }
             Char('s' | 'u')
                 if (code == Char('s') && has("s")) || (code == Char('u') && has("u")) =>
             {

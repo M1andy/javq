@@ -96,6 +96,8 @@ fn send_keys(seq: &str, events: &[i32]) {
                             67
                         } else if matches!(ch, '/' | '?') {
                             0xbf // VK_OEM_2
+                        } else if ch == '\\' {
+                            0xdc // VK_OEM_5
                         } else {
                             ch.to_ascii_uppercase() as u16
                         },
@@ -161,7 +163,7 @@ fn pending_search_edit_and_reorder() {
     until(|| screen().contains("继续处理"));
     keys("1/02\r");
     until(|| screen().contains("2/2") && screen().contains("restored"));
-    keys("?01\r");
+    keys("\\01\r");
     until(|| screen().contains("1/2"));
     keys("\rj\r");
     until(|| {
@@ -247,7 +249,11 @@ fn takeover() {
         assert!(marker[..4].iter().all(|v| !v.is_empty()) && marker[4].is_empty());
         until(|| screen().contains("只读模式") && !screen().contains("确认选择"));
         keys("1sl\r");
-        thread::sleep(Duration::from_millis(300));
+        until(|| screen().contains("输入文件路径"));
+        keys("\u{3}\u{1b}");
+        until(|| screen().contains("选中任务"));
+        keys("\u{3}\u{1b}");
+        until(|| screen().contains("已完成队列"));
         exit(&mut a, key, 0);
         assert_eq!(flags(), original);
         assert_eq!(owner(), marker);
@@ -265,31 +271,30 @@ fn live_controls() {
         return;
     }
     let original = flags();
-    for key in ["q", "Q", "\u{3}", "\u{3}\u{3}", "stop", "now"] {
-        let graceful = matches!(key, "q" | "Q" | "stop");
+    for key in ["\u{3}", "\u{3}\u{3}", "stop", "now"] {
+        let graceful = key == "stop";
         let f = Fixture::new(if graceful { "brief" } else { "wait" });
         f.run(&["scan"]);
         let mut a = app(&f, &["run", "--no-scan"]);
         until(|| !meta(&f, "jasna_identity").is_empty() && flags() != original);
         let heartbeat = meta(&f, "worker_heartbeat");
-        if key != "q" {
-            keys("1sl");
-            until(|| meta(&f, "worker_heartbeat") != heartbeat);
-        }
+        keys("qQ1\u{3}sl\u{3}");
+        until(|| screen().contains("确认选择") && meta(&f, "worker_heartbeat") != heartbeat);
+        assert_eq!(meta(&f, "stop_flag"), "");
         match key {
-            "Q" => {
-                keys("Qq");
-                thread::sleep(Duration::from_millis(200));
-                assert_eq!(meta(&f, "stop_flag"), "");
-                keys("Q")
-            }
             "stop" => {
                 f.run(&["stop"]);
             }
             "now" => {
                 f.run(&["stop", "--now"]);
             }
-            _ => keys(key),
+            _ => {
+                keys("\u{1b}");
+                until(|| !screen().contains("确认选择"));
+                keys("\u{1b}");
+                until(|| screen().contains("Ctrl+C"));
+                keys(key);
+            }
         }
         exit(&mut a, "", 130);
         assert_eq!(flags(), original);

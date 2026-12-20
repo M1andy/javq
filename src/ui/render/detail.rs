@@ -206,7 +206,6 @@ impl View {
     pub(super) fn detail(&mut self, f: &mut Frame, body: Rect) {
         let mut title = match self.screen {
             Screen::Detail(p) => p.title().into(),
-            Screen::Help => "快捷键帮助".into(),
             _ => format!("{} · {}", self.status.label(), self.scope()),
         };
         if self.screen == Screen::Detail(File)
@@ -242,10 +241,8 @@ impl View {
             }
             return;
         }
-        let help = (self.screen == Screen::Help).then(|| self.help());
         let s = &self.summary;
         let text = match self.screen {
-            Screen::Help => help.unwrap_or_default(),
             #[cfg(test)]
             Screen::Detail(Panel::ReadOnly(_, value)) => value.into(),
             Screen::Item => self.item(),

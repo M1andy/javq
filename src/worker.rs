@@ -58,7 +58,6 @@ pub fn run(db: &mut Connection, cfg: &Config, args: Run) -> Result<u8> {
         rules,
         ui: Dashboard::start(cfg),
         remaining: args.max,
-        graceful: false,
     };
     let mut done = 0;
     let code = loop {
@@ -109,7 +108,6 @@ struct Worker<'a> {
     rules: Rules,
     ui: Dashboard,
     remaining: Option<u32>,
-    graceful: bool,
 }
 
 struct Attempt<'a> {
@@ -138,9 +136,7 @@ impl Worker<'_> {
             };
 
             if attempted && self.ui.interactive() {
-                if self.ui.tick(self.db, self.remaining, "", None)? {
-                    return Ok(None);
-                }
+                self.ui.tick(self.db, self.remaining, "", None)?;
                 if INTERRUPTS.load(Ordering::SeqCst) > 0
                     || !db::get(self.db, "stop_flag")?.is_empty()
                 {
@@ -161,8 +157,7 @@ impl Worker<'_> {
             if matches!(outcome, Outcome::Done) {
                 *done += 1
             }
-            if self.graceful
-                || matches!(outcome, Outcome::Interrupted)
+            if matches!(outcome, Outcome::Interrupted)
                 || INTERRUPTS.load(Ordering::SeqCst) > 0
                 || !db::get(self.db, "stop_flag")?.is_empty()
             {
@@ -419,33 +414,13 @@ impl Worker<'_> {
             {
                 last_write = Some(Instant::now());
             }
-            let stop = if stopping.is_some() {
-                "now"
-            } else if self.graceful {
-                "graceful"
-            } else {
-                &flag
-            };
-            if self.ui.tick(
+            let stop = if stopping.is_some() { "now" } else { &flag };
+            self.ui.tick(
                 self.db,
                 self.remaining.map(|n| n - 1),
                 stop,
                 Some((a.job.id, &p)),
-            )? {
-                self.graceful = true;
-            }
-            if self.graceful
-                && flag.is_empty()
-                && try_write(self.db, |tx| {
-                    tx.execute(
-                        "UPDATE meta SET value='graceful' WHERE key='stop_flag' AND value=''",
-                        [],
-                    )?;
-                    Ok(())
-                })?
-            {
-                flag = db::get(self.db, "stop_flag")?;
-            }
+            )?;
             thread::sleep(tick);
         }
     }
