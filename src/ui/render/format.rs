@@ -1,6 +1,102 @@
 use super::*;
 use chrono::{DateTime, Local};
 
+impl View {
+    pub(super) fn search_term(&self) -> String {
+        if !matches!(self.screen, Screen::List | Screen::Item) {
+            return String::new();
+        }
+        if let Some(editor) = &self.editor {
+            if matches!(editor.mode, edit::Mode::Search { .. }) {
+                return editor.text.trim().to_lowercase();
+            }
+        }
+        self.last_search
+            .as_ref()
+            .map_or_else(String::new, |(q, _)| q.to_lowercase())
+    }
+}
+
+// Search uses lowercase strings, whose byte offsets need not be valid in
+// the original. Walk whole graphemes to keep accents and wide glyphs intact.
+pub(super) fn highlighted(text: &str, needle: &str, width: usize) -> Line<'static> {
+    if needle.is_empty() {
+        return Line::from(ellipsis(text, width));
+    }
+    let text = clean(text);
+    let folded = text.to_lowercase();
+    let mut matches = folded.match_indices(needle).peekable();
+    let Some(&(first, _)) = matches.peek() else {
+        return Line::from(ellipsis(&text, width));
+    };
+    let mut line = Line::default();
+    let mut offset = 0;
+    let mut used = 0;
+    let mut part = String::new();
+    let mut active = false;
+    let push = |line: &mut Line<'static>, part: String, hit| {
+        if !part.is_empty() {
+            line.push_span(if hit {
+                part.fg(YELLOW).bold().underlined()
+            } else {
+                part.into()
+            });
+        }
+    };
+    let total = text.width();
+    let mut skip = 0;
+    if total > width {
+        // Leave context on both sides when the first hit is in a long path.
+        let context = width.saturating_sub(needle.width() + 2) / 2;
+        skip = folded[..first]
+            .width()
+            .saturating_sub(context)
+            .min(total - width + 1);
+    }
+    let mut pos = 0;
+    for atom in Span::raw(text).styled_graphemes(Style::default()) {
+        let end = offset
+            + atom
+                .symbol
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(char::len_utf8)
+                .sum::<usize>();
+        let hit = matches.peek().is_some_and(|&(start, _)| start < end);
+        while matches
+            .peek()
+            .is_some_and(|&(start, _)| start + needle.len() <= end)
+        {
+            matches.next();
+        }
+        offset = end;
+        let n = atom.symbol.width();
+        pos += n;
+        if pos <= skip && end <= first {
+            if used == 0 && width > needle.width() {
+                line.push_span("…");
+                used = 1;
+            }
+            continue;
+        }
+        if used + n > width || (used + n == width && pos < total && !hit) {
+            if used < width {
+                push(&mut line, std::mem::take(&mut part), active);
+                line.push_span("…");
+            }
+            break;
+        }
+        if active != hit {
+            push(&mut line, std::mem::take(&mut part), active);
+            active = hit;
+        }
+        part.push_str(atom.symbol);
+        used += n;
+    }
+    push(&mut line, part, active);
+    line
+}
+
 pub(super) fn ellipsis(text: &str, width: usize) -> String {
     let text = clean(text);
     let total = text.width();

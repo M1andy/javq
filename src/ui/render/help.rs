@@ -62,8 +62,7 @@ impl View {
         let mut controls = Vec::new();
         for h in hints {
             match h.key {
-                "" | "?" | "gg" | "1-5" | "r" => {}
-                "G" if h.label == "底部" => {}
+                "" | "?" | "r" => {}
                 "/\\" => local.extend([("/", "向下搜索"), ("\\", "向上搜索")]),
                 _ if h.right => controls.push((h.key, h.label)),
                 _ => local.push((h.key, h.label)),
@@ -73,13 +72,30 @@ impl View {
         let mut right = Vec::new();
         section(&mut left, "当前页面", &local, width);
         let mut navigation = vec![
-            ("方向键", "对应 h / j / k / l"),
+            (
+                "方向键",
+                if parent == Screen::List {
+                    "↑/← 上一项，↓/→ 下一项"
+                } else {
+                    "对应 h / j / k / l"
+                },
+            ),
             ("PgUp / PgDn", "上页 / 下页"),
             ("gg / Home", "到顶部"),
-            ("G / End", "到底部"),
+            (
+                "G / End",
+                if parent == Screen::Detail(Panel::Live) {
+                    "恢复跟随"
+                } else {
+                    "到底部"
+                },
+            ),
             ("1 – 5", "直达全库各状态"),
         ];
         if parent == Screen::Overview {
+            if !matches!(self.focus, Panel::State(_)) {
+                navigation.push(("h/l", "状态栏内切换状态"));
+            }
             navigation.push(("Tab / Shift+Tab", "遍历栏目"));
         }
         if self.end == End::Running
@@ -103,12 +119,15 @@ impl View {
                 && (parent == Screen::Overview || self.status == Status::Pending)
             {
                 list.push(("Enter → j/k", "合并选中项并整体移动"));
-                list.push(("调序中", "可翻页或移到首尾"));
+                list.push(("调序中", "↑↓ 移动，可翻页或移到首尾"));
                 list.push(("Enter", "确认调序并清空选择"));
                 list.push(("Esc", "退出调序并保留选择"));
             }
             if parent == Screen::Overview && !self.readonly && self.stopping.is_empty() {
                 list.extend([("s", "跳过待处理项"), ("u", "重新入队")]);
+            }
+            if !self.readonly && self.stopping.is_empty() {
+                list.push(("h/l 或 ←/→", "在确认框中选择"));
             }
             section(&mut right, "列表操作", &list, width);
         }

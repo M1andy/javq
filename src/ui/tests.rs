@@ -174,7 +174,7 @@ fn overview_only_interrupt_and_contextual_shortcuts() {
         "Ctrl+D",
         "Ctrl+P",
         "勾选",
-        "展开详情",
+        "展开栏目",
         "Ctrl+C",
     ] {
         assert!(help.contains(key), "{key}\n{help}");
@@ -199,9 +199,11 @@ fn overview_only_interrupt_and_contextual_shortcuts() {
         marked.contains("已选1项") && marked.contains(">*"),
         "{marked}"
     );
-    press(&mut v, Char('z'));
+    press(&mut v, Char('i'));
     assert_eq!(v.screen, Screen::Item);
     press(&mut v, Char('z'));
+    assert_eq!(v.screen, Screen::Item);
+    press(&mut v, Esc);
     assert_eq!(v.screen, Screen::List);
     assert_eq!(v.marked.len(), 1);
     press(&mut v, Char('?'));
@@ -228,6 +230,41 @@ fn overview_only_interrupt_and_contextual_shortcuts() {
     press(&mut v, Esc);
     press(&mut v, Esc);
     assert_eq!(ctrl(&mut v, 'c'), Intent::Interrupt);
+}
+
+#[test]
+fn arrows_move_the_list_cursor_and_zoom_returns_to_the_same_panel() {
+    let mut v = fixture();
+    for panel in [Panel::State(Failed), Panel::Recent(Skipped)] {
+        v.focus = panel;
+        assert_eq!(press(&mut v, Char('z')), Intent::Load(0, None));
+        assert_eq!(v.screen, Screen::List);
+        press(&mut v, Char('z'));
+        assert_eq!((v.screen, v.focus), (Screen::Overview, panel));
+        press(&mut v, Char('z'));
+        v.page = page(&[4, 5, 6]);
+        for key in [KeyCode::Up, KeyCode::Left] {
+            assert_eq!(press(&mut v, key), Intent::Select(2));
+        }
+        for key in [KeyCode::Down, KeyCode::Right] {
+            assert_eq!(press(&mut v, key), Intent::Select(1));
+        }
+        press(&mut v, Char('v'));
+        press(&mut v, Char('z'));
+        assert_eq!((v.screen, v.focus), (Screen::Overview, panel));
+        assert!(v.marked.is_empty());
+    }
+    press(&mut v, Char('d'));
+    press(&mut v, Char('1'));
+    press(&mut v, Char('z'));
+    assert_eq!(v.focus, Panel::State(Pending));
+    assert_eq!(v.screen, Screen::Overview);
+    assert!(v.stack.is_empty());
+    press(&mut v, Char('z'));
+    v.page = page(&[4, 5, 6]);
+    press(&mut v, Enter);
+    assert_eq!(press(&mut v, KeyCode::Right), Intent::None);
+    assert_eq!(press(&mut v, KeyCode::Down), Intent::Move(1));
 }
 
 #[test]
@@ -547,6 +584,158 @@ fn extension_and_contextual_help() {
     assert_eq!(v.focus, Panel::Input);
 }
 #[test]
+fn table_headers_follow_nonempty_panels_and_status() {
+    let mut v = fixture();
+    for (w, h) in [(120, 44), (80, 52), (49, 62)] {
+        let text = frame(&mut v, w, h, "");
+        assert_eq!(text.matches("排序│序号│番号").count(), 4, "{text}");
+        assert_eq!(text.matches("体积变更").count(), 1);
+        assert_eq!(text.matches("│文件路径").count(), 4);
+    }
+    for status in [Done, Skipped, Failed, Pending] {
+        v.recent.insert(status, Page::default());
+        let text = frame(&mut v, 120, 44, "");
+        assert_eq!(
+            text.matches("排序│序号│番号").count(),
+            v.recent
+                .values()
+                .filter(|page| !page.rows.is_empty())
+                .count()
+        );
+        assert!(!text.contains("体积变更"));
+    }
+    v.screen = Screen::List;
+    for status in Status::ALL {
+        v.status = status;
+        v.page = page(&[11, 9]);
+        let text = frame(&mut v, 80, 24, "");
+        let header = text.lines().nth(2).unwrap();
+        assert!(header.contains("排序│序号│番号│文件大小"), "{header}");
+        assert!(header.contains("│文件路径"));
+        assert_eq!(header.contains("体积变更"), status == Done);
+        assert!(text.contains(">1│#11") && text.contains("2│#9"));
+        v.page = Page::default();
+        assert!(!frame(&mut v, 80, 24, "").contains("排序"));
+    }
+}
+
+#[test]
+fn search_highlights_live_and_submitted_terms_in_color_and_mono() {
+    let mut v = fixture();
+    v.screen = Screen::List;
+    v.page = page(&[11, 12]);
+    v.page.rows[0].src = format!(
+        "{}İ中文AbC{}\\ABC-001.mp4",
+        "路径".repeat(30),
+        "长".repeat(30)
+    );
+    v.page.rows[0].out = Some("隐含输出.mp4".into());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut hits = |v: &mut View, lines: std::ops::Range<usize>| {
+        let frame = terminal.draw(|f| v.draw(f)).unwrap();
+        frame.buffer.content[80 * lines.start..80 * lines.end]
+            .iter()
+            .filter(|c| c.modifier.contains(Modifier::UNDERLINED))
+            .map(|c| {
+                assert!(c.modifier.contains(Modifier::BOLD));
+                if v.mono {
+                    assert_eq!(c.fg, Color::Reset);
+                } else {
+                    assert_eq!(c.fg, render::YELLOW);
+                }
+                c.symbol()
+            })
+            .collect::<String>()
+    };
+    for c in "/中文abc".chars() {
+        press(&mut v, Char(c));
+    }
+    assert_eq!(hits(&mut v, 3..4), "中文AbC");
+    assert_eq!(press(&mut v, Enter), Intent::Search(false));
+    v.mono = true;
+    assert_eq!(hits(&mut v, 3..4), "中文AbC");
+    for c in "\\abc".chars() {
+        press(&mut v, Char(c));
+    }
+    assert_eq!(hits(&mut v, 3..4), "ABCAbC");
+    press(&mut v, Esc);
+    assert_eq!(hits(&mut v, 3..4), "中文AbC");
+    for c in "/#1".chars() {
+        press(&mut v, Char(c));
+    }
+    assert_eq!(hits(&mut v, 3..5), "#1#1");
+    press(&mut v, Esc);
+    for c in "/隐含".chars() {
+        press(&mut v, Char(c));
+    }
+    assert_eq!(hits(&mut v, 15..22), "隐含");
+    press(&mut v, Esc);
+    press(&mut v, Char('3'));
+    assert!(v.last_search.is_none());
+}
+
+#[test]
+fn navigation_hints_are_only_shown_in_help() {
+    let mut v = fixture();
+    v.focus = Panel::State(Pending);
+    v.page = page(&[1, 2]);
+    for mono in [false, true] {
+        v.mono = mono;
+        for screen in [
+            Screen::Overview,
+            Screen::List,
+            Screen::Item,
+            Screen::Detail(Panel::Command),
+            Screen::Detail(Panel::Live),
+            Screen::Disk,
+        ] {
+            v.screen = screen;
+            for width in [26, 80, 180] {
+                let text = frame(&mut v, width, 30, "");
+                let footer = text.lines().last().unwrap();
+                assert!(footer.contains('?'), "{footer}");
+                for key in [
+                    "↑", "↓", "←", "→", "1-5", "直达", "j/k", "h/l", "gg", "G", "z",
+                ] {
+                    assert!(!footer.contains(key), "{screen:?} {footer}");
+                }
+                if screen == Screen::Overview {
+                    for i in 1..=5 {
+                        assert!(!text.contains(&format!("[{i}]")));
+                    }
+                }
+            }
+        }
+    }
+    v.screen = Screen::Overview;
+    press(&mut v, Char('?'));
+    let help = frame(&mut v, 120, 44, "");
+    for key in [
+        "方向键",
+        "直达全库",
+        "j/k",
+        "h/l",
+        "gg/Home",
+        "G/End",
+        "z展开栏目",
+        "在确认框中选择",
+    ] {
+        assert!(help.contains(key), "{key}\n{help}");
+    }
+    press(&mut v, Esc);
+    press(&mut v, Char('z'));
+    assert_eq!(v.screen, Screen::List);
+    press(&mut v, Char('?'));
+    let help = frame(&mut v, 120, 44, "");
+    assert!(help.contains("z返回总览") && help.contains("↑/←上一项"));
+    press(&mut v, Esc);
+    press(&mut v, Enter);
+    let text = frame(&mut v, 120, 44, "");
+    let footer = text.lines().last().unwrap();
+    assert_eq!(footer, "[Enter]确认调序[Esc]退出调序");
+}
+
+#[test]
 fn formatting_alignment_and_footer() {
     let mut v = fixture();
     v.summary.max_id = 10000;
@@ -667,7 +856,8 @@ fn compact_confirmation_and_hidden_submit() {
     press(&mut v, Char('u'));
     press(&mut v, Char('l'));
     let text = frame(&mut v, 26, 8, "");
-    for needle in ["#97", "失败", "h/l", "Enter", "Esc"] {
+    assert!(!text.contains("h/l"));
+    for needle in ["#97", "失败", "Enter", "Esc"] {
         assert!(text.contains(needle), "{text}")
     }
     v.width = 10;

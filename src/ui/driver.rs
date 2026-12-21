@@ -210,8 +210,8 @@ impl Dashboard {
         } else {
             v.page.offset
         };
-        let top = if v.status == Status::Pending && anchor.is_none() {
-            Page::pending_top(top, limit, v.page.total, v.page.selected, index)
+        let top = if anchor.is_none() {
+            Page::viewport_top(top, limit, v.page.total, v.page.selected, index)
         } else {
             top
         };
@@ -319,11 +319,10 @@ impl Dashboard {
         let data = self.data.as_mut().unwrap();
         match v.screen {
             Screen::Overview => {
-                let stride = if v.width < 50 { 2 } else { 1 };
                 let limits: HashMap<_, _> = v
                     .recent
                     .keys()
-                    .map(|&s| (s, v.visible_lines(Panel::Recent(s)) / stride))
+                    .map(|&s| (s, v.visible_lines(Panel::Recent(s))))
                     .collect();
                 data.verify(
                     v.recent.iter_mut().flat_map(|(&s, page)| {
@@ -528,14 +527,13 @@ impl Dashboard {
                 let page = &mut self.view.page;
                 let visible = (page.offset..page.offset + page.rows.len()).contains(&i);
                 if visible
-                    && (self.view.status != Status::Pending
-                        || Page::pending_top(
-                            page.offset,
-                            page.rows.len(),
-                            page.total,
-                            page.selected,
-                            i,
-                        ) == page.offset)
+                    && Page::viewport_top(
+                        page.offset,
+                        page.rows.len(),
+                        page.total,
+                        page.selected,
+                        i,
+                    ) == page.offset
                 {
                     page.selected = i;
                     self.selected();
@@ -887,7 +885,74 @@ mod tests {
     }
 
     #[test]
-    fn pending_scrolls_one_row_at_each_edge_and_keeps_order_on_confirm() -> Result<()> {
+    fn all_lists_scroll_one_row_at_a_time_and_keep_the_cursor_on_page_jumps() -> Result<()> {
+        use KeyCode::*;
+        for status in Status::ALL {
+            for session in [false, true] {
+                if session && status == Running {
+                    continue;
+                }
+                let (mut app, mut db) = fixture()?;
+                db.execute_batch(
+                    "WITH RECURSIVE ids(n) AS (VALUES(4) UNION ALL SELECT n+1 FROM ids WHERE n<37)
+                     INSERT INTO jobs(id,src_key,src_path) SELECT n,n,n FROM ids;",
+                )?;
+                db.execute("UPDATE jobs SET status=?, finished_at=id", [status.key()])?;
+                if session && status != Pending {
+                    for id in 1..=37 {
+                        app.committed(&db, id, status, None)?;
+                    }
+                }
+                app.refresh(&db, true, false)?;
+                app.view.focus = if session {
+                    Panel::Recent(status)
+                } else {
+                    Panel::State(status)
+                };
+                send(&mut app, &mut db, Enter)?;
+                let size = app.view.page.rows.len();
+                assert!(size >= 3 && size * 3 < app.view.page.total);
+                for i in 1..=size + 2 {
+                    send(&mut app, &mut db, Down)?;
+                    assert_eq!(
+                        app.view.page.offset,
+                        (i + 2).saturating_sub(size),
+                        "{status:?} session={session}"
+                    );
+                }
+                for _ in 0..size {
+                    send(&mut app, &mut db, Up)?;
+                }
+                assert_eq!((app.view.page.offset, app.view.page.selected), (1, 2));
+                send(&mut app, &mut db, PageDown)?;
+                assert_eq!(
+                    (app.view.page.offset, app.view.page.selected),
+                    (1 + size, 2 + size)
+                );
+                let id = app.view.row().unwrap().id;
+                send(&mut app, &mut db, PageUp)?;
+                assert_eq!(app.view.page.offset, 1);
+                type_text(&mut app, &mut db, &format!("/#{id}"))?;
+                send(&mut app, &mut db, Enter)?;
+                assert_eq!(app.view.row().unwrap().id, id);
+                assert_eq!(app.view.page.offset, 1 + size);
+                send(&mut app, &mut db, Home)?;
+                send(&mut app, &mut db, Up)?;
+                assert_eq!(app.view.page.offset, 37 - size);
+                app.view.height = 10;
+                app.refresh(&db, false, true)?;
+                assert_eq!((app.view.page.offset, app.view.page.selected), (35, 36));
+                send(&mut app, &mut db, Down)?;
+                assert_eq!((app.view.page.offset, app.view.page.selected), (0, 0));
+                send(&mut app, &mut db, Down)?;
+                assert_eq!((app.view.page.offset, app.view.page.selected), (1, 1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_keeps_order_and_viewport_on_confirm() -> Result<()> {
         use KeyCode::*;
         let (mut app, mut db) = fixture()?;
         app.view.end = super::End::Finished;
@@ -898,19 +963,6 @@ mod tests {
         app.refresh(&db, true, false)?;
         type_text(&mut app, &mut db, "1")?;
         let size = app.view.page.rows.len();
-        for i in 1..=size + 2 {
-            send(&mut app, &mut db, Down)?;
-            assert_eq!(app.view.page.offset, (i + 2).saturating_sub(size));
-        }
-        for _ in 0..size {
-            send(&mut app, &mut db, Up)?;
-        }
-        assert_eq!((app.view.page.offset, app.view.page.selected), (1, 2));
-        send(&mut app, &mut db, PageDown)?;
-        assert_eq!(app.view.page.offset, 1 + size);
-        send(&mut app, &mut db, PageUp)?;
-        assert_eq!(app.view.page.offset, 1);
-        send(&mut app, &mut db, Home)?;
         for _ in 1..size {
             send(&mut app, &mut db, Down)?;
         }
@@ -1008,7 +1060,7 @@ mod tests {
         use KeyCode::*;
         let (mut app, mut db) = fixture()?;
         app.view.end = super::End::Finished;
-        app.view.height = 9; // two rows per page
+        app.view.height = 10; // two rows per page plus heading
         db.execute_batch(
             "UPDATE jobs SET status='pending';
             INSERT INTO jobs(src_key,src_path) VALUES('d','d'),('e','e'),('f','f')",
@@ -1096,6 +1148,28 @@ mod tests {
         app.refresh(&db, true, false)?;
         assert!(app.view.confirm.is_none() && app.view.marked.is_empty());
         assert_eq!(app.view.summary.failed, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn search_in_recent_results_uses_session_order_and_membership() -> Result<()> {
+        use KeyCode::*;
+        for status in [Failed, Skipped] {
+            let (mut app, mut db) = fixture()?;
+            db.execute("UPDATE jobs SET status=?,finished_at=id", [status.key()])?;
+            for id in [2, 3] {
+                app.committed(&db, id, status, None)?;
+            }
+            app.refresh(&db, true, false)?;
+            app.view.focus = Panel::Recent(status);
+            type_text(&mut app, &mut db, "z/#1")?;
+            send(&mut app, &mut db, Enter)?;
+            assert!(app.view.feedback.as_ref().unwrap().contains("未找到"));
+            assert_eq!(app.view.row().unwrap().id, 3);
+            type_text(&mut app, &mut db, "/#2")?;
+            send(&mut app, &mut db, Enter)?;
+            assert_eq!(app.view.row().unwrap().id, 2);
+        }
         Ok(())
     }
 

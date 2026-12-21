@@ -35,8 +35,8 @@ impl Data {
             }
             distance == 1
         };
-        if status == Status::Done && session {
-            for (i, row) in self.done.iter().enumerate() {
+        if let Some(rows) = self.session_rows(status, session) {
+            for (i, row) in rows.iter().enumerate() {
                 if matches(row.id, &row.src, row.out.as_deref()) && consider(i) {
                     break;
                 }

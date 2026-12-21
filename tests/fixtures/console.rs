@@ -85,6 +85,7 @@ fn send_keys(seq: &str, events: &[i32]) {
     for ch in seq.chars() {
         let mut count = 0;
         let ctrl = matches!(ch, '\u{3}' | '\u{4}' | '\u{10}' | '\u{15}');
+        let arrow = "←↑→↓".chars().position(|c| c == ch);
         for &down in events {
             let input = INPUT_RECORD {
                 EventType: KEY_EVENT as u16,
@@ -92,7 +93,9 @@ fn send_keys(seq: &str, events: &[i32]) {
                     KeyEvent: KEY_EVENT_RECORD {
                         bKeyDown: down,
                         wRepeatCount: 1,
-                        wVirtualKeyCode: if ctrl {
+                        wVirtualKeyCode: if let Some(index) = arrow {
+                            0x25 + index as u16 // VK_LEFT through VK_DOWN
+                        } else if ctrl {
                             ch as u16 + 64
                         } else if matches!(ch, '/' | '?') {
                             0xbf // VK_OEM_2
@@ -102,7 +105,7 @@ fn send_keys(seq: &str, events: &[i32]) {
                             ch.to_ascii_uppercase() as u16
                         },
                         uChar: KEY_EVENT_RECORD_0 {
-                            UnicodeChar: ch as u16,
+                            UnicodeChar: if arrow.is_some() { 0 } else { ch as u16 },
                         },
                         dwControlKeyState: if ctrl {
                             LEFT_CTRL_PRESSED
@@ -163,6 +166,15 @@ fn pending_search_edit_and_reorder() {
     until(|| screen().contains("继续处理"));
     keys("1/02\r");
     until(|| screen().contains(">2│#2") && screen().contains("restored"));
+    for (key, expected) in [
+        ("↑", ">1│#1"),
+        ("→", ">2│#2"),
+        ("←", ">1│#1"),
+        ("↓", ">2│#2"),
+    ] {
+        keys(key);
+        until(|| screen().contains(expected));
+    }
     keys("\\01\r");
     until(|| screen().contains(">1│#1"));
     keys("v\r");
@@ -204,6 +216,10 @@ fn finished_output_size_and_change() {
     keys("3");
     until(|| screen().contains("2.0B-50.00%"));
     keys("z");
+    until(|| screen().contains("已完成队列") && !screen().contains("选中任务"));
+    keys("z");
+    until(|| screen().contains("选中任务") && screen().contains("体积变更"));
+    keys("\r");
     until(|| screen().contains("体积变化-50.00%"));
     keys("\u{1b}1");
     until(|| screen().contains("4.0B") && !screen().contains("-50.00%"));
@@ -222,9 +238,9 @@ fn batch_and_help() {
     until(|| screen().contains("继续处理"));
     keys("1vjv?");
     until(|| screen().contains("快捷键帮助") && screen().contains("批量跳过"));
-    keys("?z");
+    keys("?i");
     until(|| screen().contains("输入文件路径") && !screen().contains("选中任务"));
-    keys("zs");
+    keys("\u{1b}s");
     until(|| screen().contains("跳过2项"));
     keys("l\r");
     until(|| f.job(1).0 == "skipped" && f.job(2).0 == "skipped");

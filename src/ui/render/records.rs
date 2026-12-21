@@ -29,6 +29,97 @@ fn compact_item(status: Status, row: &Row) -> String {
     )
 }
 
+struct Columns {
+    rank: usize,
+    id: usize,
+    name: usize,
+    size: usize,
+    change: usize,
+    separator: &'static str,
+    stacked: bool,
+}
+
+impl Columns {
+    fn new(view: &View, page: &Page, status: Status, width: usize) -> Self {
+        let overview = view.screen == Screen::Overview;
+        let total = if overview {
+            view.recent
+                .values()
+                .map(|p| p.total)
+                .max()
+                .unwrap_or_default()
+        } else {
+            page.total
+        };
+        let rank = total.to_string().len().max(4);
+        let id = (view.summary.max_id.to_string().len() + 1).max(5);
+        let stacked = row_height(width) == 2;
+        let separator = if width < 30 || (!stacked && width < 62) {
+            "│"
+        } else {
+            " │ "
+        };
+        let size = if width < 24 { 8 } else { 9 };
+        let change = if status == Status::Done || (overview && !stacked) {
+            size + 1
+        } else {
+            0
+        };
+        let fixed = 2 + rank + id + 2 * separator.width();
+        let reserve = if stacked {
+            0
+        } else {
+            size + change + 2 * separator.width() + 8
+        };
+        let name = width.saturating_sub(fixed + reserve).clamp(4, 12);
+        Self {
+            rank,
+            id,
+            name,
+            size,
+            change,
+            separator,
+            stacked,
+        }
+    }
+
+    fn heading(&self, status: Status, width: usize) -> [Line<'static>; 2] {
+        let sep = self.separator;
+        let pad = |label: &str, w: usize| {
+            format!("{}{label}", " ".repeat(w.saturating_sub(label.width())))
+        };
+        let mut first = format!(
+            "  {}{sep}{}{sep}番号",
+            pad("排序", self.rank),
+            pad("序号", self.id)
+        );
+        let mut second = pad("文件大小", self.size);
+        if self.change > 0 {
+            second += &pad(
+                if status == Status::Done {
+                    "体积变更"
+                } else {
+                    ""
+                },
+                self.change,
+            );
+        }
+        second += sep;
+        second += if self.stacked && second.width() + 8 > width {
+            "路径"
+        } else {
+            "文件路径"
+        };
+        if !self.stacked {
+            first += &" ".repeat(self.name - 4);
+            first += sep;
+            first += &second;
+            second.clear();
+        }
+        [first, second].map(|s| Line::from(s).fg(LABEL).bold())
+    }
+}
+
 impl View {
     pub(super) fn rows(
         &self,
@@ -48,26 +139,21 @@ impl View {
             f.render_widget(empty.fg(LABEL), area);
             return;
         }
-        let height = row_height(area.width as usize) as u16;
-        let idw = (self.summary.max_id.to_string().len() + 1).max(5);
-        let pending = self.screen == Screen::List && status == Status::Pending;
-        let position_width = page.total.to_string().len().max(2);
-        let head_width = if pending {
-            position_width + 3
-        } else if area.width >= 24 {
-            "序号 ".width()
-        } else {
-            0
-        };
         let width = area.width as usize;
-        // Align the path column across all recent panels.
-        let show_change = status == Status::Done || self.screen == Screen::Overview;
-        let size_width = if show_change { 19 } else { 9 };
-        let reserved = if height == 1 { size_width + 6 } else { 0 };
-        let namew = 12.min(width.saturating_sub(2 + head_width + idw + 3 + reserved));
-        let mut remaining = area;
+        let height = row_height(width);
+        let columns = Columns::new(self, page, status, width);
+        let (heading, mut remaining) =
+            split(area, heading_height(area.height as usize, height) as u16);
+        for (line, r) in columns
+            .heading(status, width)
+            .into_iter()
+            .zip(heading.rows())
+        {
+            f.render_widget(line, r);
+        }
+        let needle = self.search_term();
         for (i, row) in page.rows.iter().enumerate() {
-            let (record, rest) = split(remaining, height);
+            let (record, rest) = split(remaining, height as u16);
             if record.is_empty() {
                 break;
             }
@@ -82,67 +168,49 @@ impl View {
                 (true, false) => "> ",
                 _ => "  ",
             };
-            let id = format!("#{}", row.id);
-            let name = ellipsis(&number(&row.src), namew);
             let mut line = Line::from(mark.fg(YELLOW));
-            if pending {
-                let position = page.offset + i + 1;
-                let tint = if selected { YELLOW } else { CYAN };
-                line.push_span(format!("{position:>position_width$}").fg(tint).bold());
-                line.push_span(" │ ".fg(divider));
-            } else if head_width > 0 {
-                line.push_span("序号 ".fg(FG));
+            let position = page.offset + i + 1;
+            let tint = if selected { YELLOW } else { CYAN };
+            line.push_span(format!("{position:>w$}", w = columns.rank).fg(tint).bold());
+            let sep = columns.separator.fg(divider);
+            line.push_span(sep.clone());
+            let id = format!("#{}", row.id);
+            line.push_span(" ".repeat(columns.id.saturating_sub(id.len())));
+            line.spans.extend(highlighted(&id, &needle, id.len()).spans);
+            line.push_span(sep.clone());
+            let name = highlighted(&number(&row.src), &needle, columns.name);
+            let gap = columns.name.saturating_sub(name.width());
+            line.spans.extend(name.spans);
+            if columns.stacked {
+                f.render_widget(line, r);
+                line = Line::default();
+            } else {
+                line.push_span(" ".repeat(gap));
+                line.push_span(sep.clone());
             }
-            line.push_span(format!("{id:>idw$}").fg(FG));
-            line.push_span(" │ ".fg(divider));
-            line.push_span(name.clone().fg(FG));
+            let size = size_label(row.display_size(status));
+            line.push_span(" ".repeat(columns.size.saturating_sub(size.width())));
+            line.push_span(size.fg(FG));
+            if status == Status::Done {
+                let change = change_span(row).unwrap_or_default();
+                line.push_span(" ".repeat(columns.change.saturating_sub(change.width()).max(1)));
+                line.push_span(change);
+            } else if columns.change > 0 {
+                line.push_span(" ".repeat(columns.change));
+            }
             let path = match status {
                 Status::Pending if session => row.preview.as_deref().unwrap_or(""),
                 Status::Done => row.out.as_deref().unwrap_or("未记录"),
                 _ => &row.src,
             };
-            let note = if status == Status::Pending && session && !row.note.is_empty() {
-                format!("{}  ", row.note)
-            } else {
-                String::new()
-            };
-            if height == 2 {
-                f.render_widget(line, r);
-                line = Line::default();
-            } else {
-                line.push_span(
-                    format!("{} │ ", " ".repeat(namew.saturating_sub(name.width()))).fg(divider),
-                );
+            line.push_span(sep);
+            if status == Status::Pending && session && !row.note.is_empty() {
+                line.push_span(format!("{}  ", row.note).fg(ORANGE));
             }
-            let size = size_label(row.display_size(status));
-            if height == 1 {
-                line.push_span(" ".repeat(9usize.saturating_sub(size.width())));
-            }
-            line.push_span(size.fg(FG));
-            if show_change {
-                let change = if status == Status::Done {
-                    change_span(row)
-                } else {
-                    None
-                };
-                if let Some(change) = change {
-                    let gap = if height == 1 {
-                        10usize.saturating_sub(change.width()).max(1)
-                    } else {
-                        1
-                    };
-                    line.push_span(" ".repeat(gap));
-                    line.push_span(change);
-                } else if height == 1 {
-                    line.push_span(" ".repeat(10));
-                }
-            }
-            if line.width() + 3 < width {
-                line.push_span(" │ ".fg(divider));
-                line.push_span(note.fg(ORANGE));
-                line.push_span(ellipsis(path, width.saturating_sub(line.width())).fg(FG));
-            }
-            f.render_widget(line, if height == 2 { next } else { r });
+            let available = width.saturating_sub(line.width());
+            line.spans
+                .extend(highlighted(path, &needle, available).spans);
+            f.render_widget(line, if columns.stacked { next } else { r });
             if selected {
                 let style = if self.mono {
                     Style::new().reversed()
@@ -180,12 +248,32 @@ impl View {
         self.rows(f, area, &self.page, self.status, self.session, true);
         if !b.is_empty() {
             let area = panel(f, b, "选中任务", false, LABEL);
-            let text = match self.row() {
+            let needle = self.search_term();
+            let mut text = match self.row() {
                 Some(row) if area.height < 5 => compact_item(self.status, row),
                 _ => self.item(),
             };
+            // The list only shows one path. A search can also land on the other
+            // path, even before the asynchronous output preview is available.
+            if !needle.is_empty() {
+                if let Some(row) = self.row() {
+                    for (label, path) in [("输入", Some(&row.src)), ("输出", row.out.as_ref())]
+                    {
+                        if let Some(path) = path.filter(|p| p.to_lowercase().contains(&needle)) {
+                            if !text
+                                .lines()
+                                .take(area.height as usize)
+                                .any(|l| l.contains(path))
+                            {
+                                text = format!("{label}  {path}\n{text}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             for (line, r) in text.lines().zip(area.rows()) {
-                f.render_widget(ellipsis(line, area.width as usize), r);
+                f.render_widget(highlighted(line, &needle, area.width as usize), r);
             }
         }
     }
@@ -230,7 +318,8 @@ mod tests {
                 view.page.rows[0].out_size = bytes;
                 let frame = terminal.draw(|f| view.draw(f)).unwrap();
                 let w = width as usize;
-                let cells = &frame.buffer.content[2 * w..4 * w];
+                let rows = if width < 50 { 2 } else { 1 };
+                let cells = &frame.buffer.content[(2 + rows) * w..(2 + 2 * rows) * w];
                 let text: String = cells.iter().map(|c| c.symbol()).collect();
                 assert!(text.contains(label), "{width} {text}");
                 if change.is_empty() {
@@ -260,7 +349,8 @@ mod tests {
             (26, 8, 6, 2),
             (26, 5, 3, 2),
         ] {
-            let count = ((top - 2) / lines).max(1);
+            let heading = if top >= 2 + 2 * lines { lines } else { 0 };
+            let count = ((top - 2 - heading) / lines).max(1);
             assert_eq!(page_size(width, height), count);
             for status in Status::ALL {
                 let mut view = View {
@@ -314,7 +404,7 @@ mod tests {
                     } else {
                         assert!(!(2..height - 1).any(|i| text(i).contains('选')));
                     }
-                    let selected = 2 + (count - 1) * lines;
+                    let selected = 2 + heading + (count - 1) * lines;
                     assert!(text(selected).contains('>'));
                     for (y, row) in rows.iter().enumerate().take(top).skip(2) {
                         for cell in &row[2..width - 2] {

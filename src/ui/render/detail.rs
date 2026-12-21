@@ -281,10 +281,11 @@ impl View {
             }
             _ => return,
         };
+        let needle = self.search_term();
         let mut lines = text
             .split('\n')
             .flat_map(|s| wrap(s, area.width))
-            .map(Line::from)
+            .map(|line| highlighted(&line, &needle, area.width as usize))
             .collect::<Vec<_>>();
         if self.screen == Screen::Item && self.status == Status::Done {
             if let Some(change) = self.row().and_then(change_span) {

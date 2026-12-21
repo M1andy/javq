@@ -102,24 +102,9 @@ impl View {
             f.render_widget(editor_line(editor, w), area);
             return;
         }
-        if self.confirm.is_some() && w < 44 && self.dialog_fits() {
-            let mut line = Line::default();
-            for key in ["h/l", "Enter", "Esc"] {
-                let text = if self.mono {
-                    format!("[{key}]")
-                } else {
-                    format!(" {key} ")
-                };
-                line.push_span(text.fg(YELLOW).bg(EDGE).bold());
-                if key != "Esc" {
-                    line.push_span(" ")
-                }
-            }
-            line.push_span("取消");
-            f.render_widget(line.centered(), area);
-            return;
-        }
-        let hints = self.hints();
+        // Keep navigation available to keyboard dispatch and contextual help.
+        let mut hints = self.hints();
+        hints.retain(|h| !matches!(h.key, "j/k" | "h/l" | "z"));
         for mode in 0..3 {
             let gap = if mode == 0 { "  " } else { " " };
             let mut controls = vec![];
@@ -178,7 +163,7 @@ impl View {
                         {
                             0
                         }
-                        "v" | "z" | "u" | "s" | "L" | "Esc" | "j/k" => 1,
+                        "v" | "u" | "s" | "L" | "Esc" => 1,
                         _ => 2,
                     });
                 }

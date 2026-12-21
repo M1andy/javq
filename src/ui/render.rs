@@ -20,7 +20,7 @@ const LABEL: Color = Color::Rgb(0xbd, 0xae, 0x93);
 const FG: Color = Color::Rgb(0xeb, 0xdb, 0xb2);
 const GREEN: Color = Color::Rgb(0xb8, 0xbb, 0x26);
 const CYAN: Color = Color::Rgb(0x8e, 0xc0, 0x7c);
-const YELLOW: Color = Color::Rgb(0xfa, 0xbd, 0x2f);
+pub(super) const YELLOW: Color = Color::Rgb(0xfa, 0xbd, 0x2f);
 const ORANGE: Color = Color::Rgb(0xfe, 0x80, 0x19);
 const RED: Color = Color::Rgb(0xfb, 0x49, 0x34);
 
@@ -103,9 +103,14 @@ fn clocks(f: &mut Frame, area: Rect, row: &Row, summary: &Summary, now: f64) {
         .zip(["已用耗时", "预计剩余时间"])
         .zip(values)
     {
-        let border = Block::bordered().border_style(EDGE);
-        let inner = padded(border.inner(r));
-        f.render_widget(border, r);
+        let inner = if r.height == 1 {
+            padded(r)
+        } else {
+            let border = Block::bordered().border_style(EDGE);
+            let inner = padded(border.inner(r));
+            f.render_widget(border, r);
+            inner
+        };
         let value = duration(value);
         let (label_area, value_area) = split(inner, 1);
         if inner.width >= 14 + value.width() as u16 {
@@ -252,14 +257,16 @@ mod overview;
 mod records;
 
 impl Panel {
-    fn heights(self, width: u16) -> (u16, u16) {
+    fn heights(self, width: u16, recent: &HashMap<Status, Page>) -> (u16, u16) {
         match self {
             Self::File if width < 74 => (6, 6),
             Self::File => (4, 4),
             Self::Progress if width < 60 => (7, 7),
             Self::Progress => (6, 6),
-            Self::Recent(_) if width < 50 => (4, 8),
-            Self::Recent(_) => (3, 5),
+            Self::Recent(s) if recent.get(&s).is_some_and(|p| !p.rows.is_empty()) => {
+                let lines = row_height(width.saturating_sub(4) as usize) as u16;
+                (2 + 2 * lines, 2 + 4 * lines)
+            }
             Self::Live => (3, 6),
             _ => (3, 3),
         }
@@ -406,9 +413,16 @@ fn row_height(inner_width: usize) -> usize {
     }
 }
 
+// A narrow table uses two lines for both its heading and each record.
+// In a very short panel the first record takes priority over the heading.
+fn heading_height(lines: usize, stride: usize) -> usize {
+    lines.saturating_sub(stride).min(stride)
+}
+
 pub(super) fn page_size(width: usize, height: usize) -> usize {
     let rows = list_height(height.saturating_sub(2)).saturating_sub(2);
-    (rows / row_height(width.saturating_sub(4))).max(1)
+    let stride = row_height(width.saturating_sub(4));
+    ((rows - heading_height(rows, stride)) / stride).max(1)
 }
 
 pub(super) fn log_size(_width: usize, height: usize) -> usize {

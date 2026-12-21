@@ -224,7 +224,7 @@ impl Page {
         self.rows.get(self.selected.checked_sub(self.offset)?)
     }
 
-    pub fn pending_top(
+    pub fn viewport_top(
         top: usize,
         limit: usize,
         total: usize,
@@ -352,6 +352,15 @@ impl Data {
         Ok(())
     }
 
+    fn session_rows(&self, status: Status, session: bool) -> Option<&VecDeque<Row>> {
+        match (session, status) {
+            (true, Status::Done) => Some(&self.done),
+            (true, Status::Failed) => Some(&self.failed),
+            (true, Status::Skipped) => Some(&self.skipped),
+            _ => None,
+        }
+    }
+
     pub fn page(
         &self,
         db: &Connection,
@@ -361,12 +370,7 @@ impl Data {
         anchor: Option<i64>,
         viewport: std::ops::Range<usize>,
     ) -> Result<Page> {
-        let local = match (session, status) {
-            (true, Status::Done) => Some(&self.done),
-            (true, Status::Failed) => Some(&self.failed),
-            (true, Status::Skipped) => Some(&self.skipped),
-            _ => None,
-        };
+        let local = self.session_rows(status, session);
         let total = match local {
             Some(rows) => rows.len(),
             None if session && status == Status::Pending => {
@@ -382,11 +386,7 @@ impl Data {
         let previous = selected;
         let selected = index.unwrap_or(selected).min(total.saturating_sub(1));
         let limit = viewport.len().max(1);
-        let offset = if status == Status::Pending {
-            Page::pending_top(viewport.start, limit, total, previous, selected)
-        } else {
-            selected / limit * limit
-        };
+        let offset = Page::viewport_top(viewport.start, limit, total, previous, selected);
         let take = limit.min(total - offset);
         let rows = if take == 0 {
             Vec::new()
@@ -591,8 +591,10 @@ mod tests {
         let page = data.page(&db, Status::Done, false, 0, Some(26), 0..25)?;
         assert_eq!(
             (page.offset, page.selected, page.rows.len()),
-            (9950, 9974, 25)
+            (9951, 9974, 25)
         );
+        assert_eq!(page.row().unwrap().id, 26);
+        assert_eq!(page.rows.last().unwrap().id, 25);
         Ok(())
     }
 

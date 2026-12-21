@@ -20,7 +20,15 @@ impl View {
         self.overview_panels(body)
             .iter()
             .find(|(p, _)| *p == target)
-            .map_or(0, |(_, h)| (*h).min(body.height).saturating_sub(2) as usize)
+            .map_or(0, |(_, h)| {
+                let lines = (*h).min(body.height).saturating_sub(2) as usize;
+                if matches!(target, Recent(_)) {
+                    let stride = row_height(self.width.saturating_sub(4));
+                    (lines - heading_height(lines, stride)) / stride
+                } else {
+                    lines
+                }
+            })
     }
     fn overview_panels(&self, rect: Rect) -> Vec<(Panel, u16)> {
         if rect.height < 3 {
@@ -30,8 +38,15 @@ impl View {
             .panels()
             .into_iter()
             .filter(|p| !matches!(p, Queue | State(_)))
-            .map(|p| (p, p.heights(rect.width).0))
+            .map(|p| (p, p.heights(rect.width, &self.recent).0))
             .collect::<Vec<_>>();
+        // Drop the inner clock borders if that fits all four recent panels.
+        let required: usize = items.iter().map(|(_, h)| *h as usize).sum();
+        if rect.width >= 60 && matches!(required.saturating_sub(rect.height as usize), 1 | 2) {
+            if let Some((_, h)) = items.iter_mut().find(|(p, _)| *p == Progress) {
+                *h -= 2;
+            }
+        }
         let active = items
             .iter()
             .position(|(p, _)| *p == self.focus)
@@ -61,12 +76,12 @@ impl View {
                 break;
             }
             if let Some((_, h)) = items[first..=last].iter_mut().find(|(p, _)| *p == target) {
-                let step = if matches!(target, Recent(_)) && rect.width < 50 {
-                    2
+                let step = if matches!(target, Recent(_)) {
+                    row_height(rect.width.saturating_sub(4) as usize) as u16
                 } else {
                     1
                 };
-                let (min, ideal) = target.heights(rect.width);
+                let (min, ideal) = target.heights(rect.width, &self.recent);
                 if let Recent(s) = target {
                     if self
                         .recent
@@ -120,11 +135,12 @@ impl View {
             } else {
                 self.state_col
             };
-            let wide = a.width >= 75
-                && counts.iter().enumerate().all(|(i, n)| {
-                    format!("▶[{}]{} {}", i + 1, Status::ALL[i].label(), n).width() + 2
-                        <= a.width as usize / 5
-                });
+            let labels = std::array::from_fn::<_, 5, _>(|i| {
+                format!("{} {}", Status::ALL[i].label(), counts[i])
+            });
+            let wide = labels
+                .iter()
+                .all(|label| label.width() + 3 <= a.width as usize / labels.len());
             for (i, status) in Status::ALL.into_iter().enumerate() {
                 if !wide && i != col {
                     continue;
@@ -143,12 +159,11 @@ impl View {
                 });
                 let r = b.inner(block);
                 f.render_widget(b, block);
-                let label = format!("[{}]{} {}", i + 1, status.label(), counts[i]);
                 let mut line = Line::default();
                 if focus {
                     line.push_span("▶".fg(YELLOW))
                 }
-                line.push_span(label.fg(color(status)).bold());
+                line.push_span(labels[i].as_str().fg(color(status)).bold());
                 f.render_widget(line.centered(), r);
             }
         }

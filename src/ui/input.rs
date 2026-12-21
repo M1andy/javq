@@ -147,7 +147,6 @@ impl View {
                 add("Esc", "取消");
                 return hints;
             }
-            add("h/l", "选择");
             add("Enter", "确认选择");
             add("Esc", "取消");
             return hints;
@@ -156,12 +155,8 @@ impl View {
             add("j/k", "移动任务");
             add("Enter", "确认调序");
             add("Esc", "退出调序");
-            add("Ctrl+D/U", "翻页");
-            add("gg/G", "首尾");
             return hints;
         }
-        let searchable =
-            self.screen == List && matches!(self.status, Pending | Done) && self.row().is_some();
         let available = self.current.is_some();
         let path = self.path();
         let writable = !self.readonly && self.stopping.is_empty() && self.dialog_fits();
@@ -178,8 +173,7 @@ impl View {
                     }
                     State(_) => {
                         add("h/l", "切换状态");
-                        add("Enter", "查看列表");
-                        add("1-5", "直达")
+                        add("Enter", "查看列表")
                     }
                     File if available => add("d", "路径与命令"),
                     Input | Output if available => paths = true,
@@ -214,13 +208,9 @@ impl View {
                                 },
                             );
                         }
-                        if searchable {
-                            add("/\\", "正反搜索");
-                            if self.last_search.is_some() {
-                                add("n/N", "重复搜索");
-                            }
-                            add("gg", "顶部");
-                            add("G", "底部");
+                        add("/\\", "正反搜索");
+                        if self.last_search.is_some() {
+                            add("n/N", "重复搜索");
                         }
                     } else if !command {
                         add("j/k", "滚动")
@@ -244,22 +234,9 @@ impl View {
                     add("Tab", "切换字段")
                 }
                 add("j/k", "滚动");
-                if matches!(p, Queue | Live) {
-                    add("gg", "顶部");
-                    if p == Queue {
-                        add("G", "底部")
-                    } else if !self.following {
-                        add("G", "恢复跟随")
-                    }
-                }
                 paths = true;
             }
-            Help => add("j/k", "滚动"),
-            Disk => {
-                add("j/k", "滚动");
-                add("gg", "顶部");
-                add("G", "底部")
-            }
+            Help | Disk => add("j/k", "滚动"),
         }
         if self.screen == Detail(Live) {
             add("h/l", "横向滚动")
@@ -272,10 +249,9 @@ impl View {
         }
         match self.screen {
             Overview if available || matches!(self.focus, Queue | State(_) | Recent(_)) => {
-                add("z", "展开详情")
+                add("z", "展开栏目")
             }
-            List if self.row().is_some() => add("z", "展开详情"),
-            Item | Detail(_) | Disk => add("z", "收起详情"),
+            List | Detail(_) => add("z", "返回总览"),
             _ => {}
         }
         if paths && path.is_some() {
@@ -369,6 +345,7 @@ impl View {
     pub(super) fn back(&mut self) {
         if self.screen == List {
             self.marked.clear();
+            self.last_search = None;
         }
         if let Detail(p) = self.screen {
             self.offsets.insert(p, self.scroll);
@@ -390,6 +367,7 @@ impl View {
         }
         if self.status != status || self.session != session {
             self.page = Page::default();
+            self.last_search = None;
         }
         self.status = status;
         self.session = session;
@@ -612,6 +590,9 @@ impl View {
                     }
                 }
             }
+            Left | Right if self.screen == List => {
+                return self.navigate(if code == Left { -1 } else { 1 }, true);
+            }
             Left | Right | Char('h' | 'l') if has("h/l") => {
                 let delta = if matches!(code, Left | Char('h')) {
                     -1
@@ -692,9 +673,16 @@ impl View {
             Char('i') if has("i") => self.push(Item),
             Char('z') if has("z") && self.screen != Overview => {
                 if self.screen == List {
-                    self.push(Item)
-                } else {
-                    self.back()
+                    self.focus = if self.session {
+                        Recent(self.status)
+                    } else {
+                        self.state_col =
+                            Status::ALL.iter().position(|&s| s == self.status).unwrap();
+                        State(self.status)
+                    };
+                }
+                while self.screen != Overview {
+                    self.back();
                 }
             }
             F(1) | Char('?') => self.push(Help),
