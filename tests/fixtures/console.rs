@@ -165,7 +165,7 @@ fn pending_search_edit_and_reorder() {
     f.run(&["scan"]);
     until(|| screen().contains("继续处理"));
     keys("1/02\r");
-    until(|| screen().contains(">2│#2") && screen().contains("restored"));
+    until(|| screen().contains(">2│#2") && screen().contains("Restored"));
     for (key, expected) in [
         ("↑", ">1│#1"),
         ("→", ">2│#2"),

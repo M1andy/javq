@@ -178,9 +178,16 @@ impl Worker<'_> {
         }
         let changed = self.db.execute(
             "UPDATE jobs SET status=?,error=?,progress=0,finished_at=?,exit_code=NULL
-             WHERE id=? AND status='pending'
+             WHERE id=? AND status='pending' AND src_path=? AND NULLIF(out_path,'') IS ?
              AND NOT EXISTS (SELECT 1 FROM meta WHERE key='stop_flag' AND value!='')",
-            params![status, note, db::now(), job.id],
+            params![
+                status,
+                note,
+                db::now(),
+                job.id,
+                job.src.to_str(),
+                job.out.as_deref().and_then(Path::to_str)
+            ],
         )?;
         if changed == 0 {
             return Ok(Outcome::Changed);
@@ -247,8 +254,9 @@ impl Worker<'_> {
             let changed = tx.execute(
                 "UPDATE jobs SET status='running',started_at=?,out_path=?,src_size=?,out_size=NULL,attempts=attempts+1,
                  progress=0,stage=NULL,stage_pct=NULL,stage_timings=NULL,last_line=NULL,
-                 error=NULL,exit_code=NULL,finished_at=NULL WHERE id=? AND status='pending'",
-                params![a.start, a.output, src_size, job.id],
+                 error=NULL,exit_code=NULL,finished_at=NULL WHERE id=? AND status='pending'
+                AND src_path=? AND NULLIF(out_path,'') IS ?",
+                params![a.start, a.output, src_size, job.id, job.src.to_str(),job.out.as_deref().and_then(Path::to_str)],
             )?;
             if changed == 0 {
                 return Ok(Outcome::Changed);
@@ -345,6 +353,15 @@ impl Worker<'_> {
         };
         tx.commit()?;
         drop(tracker);
+        if matches!(outcome, Outcome::Done) {
+            if let Err(err) = crate::migrate::after_resume(self.db, self.cfg, job, &out) {
+                self.ui.notice(&format!("断点任务更名暂缓 {err:#}"));
+                ensure!(
+                    db::get(self.db, crate::migrate::JOURNAL)?.is_empty(),
+                    "请先恢复未完成的更名"
+                );
+            }
+        }
         let status = match outcome {
             Outcome::Done => Status::Done,
             Outcome::Failed if job.attempts + 1 >= self.cfg.queue.max_attempts => Status::Failed,

@@ -18,9 +18,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::progress::{Lines, Splitter};
 use crate::text::wrap;
 
-type FileId = (u32, u32, u32);
+pub(crate) type FileId = (u32, u32, u32);
 
-fn identity(file: &File) -> io::Result<FileId> {
+pub(crate) fn identity(file: &File) -> io::Result<FileId> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // 文件在调用期间保持打开，输出结构由本函数独占。
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {

@@ -18,6 +18,15 @@ pub fn now() -> f64 {
 }
 
 pub fn open() -> Result<Connection> {
+    let db = open_for_migration()?;
+    ensure!(
+        get(&db, crate::migrate::JOURNAL)?.is_empty(),
+        "存在未完成的文件迁移，请先执行 javq migrate --recover"
+    );
+    Ok(db)
+}
+
+pub fn open_for_migration() -> Result<Connection> {
     let mut db = Connection::open("queue.db")?;
     db.busy_timeout(Duration::from_secs(8))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
@@ -109,6 +118,10 @@ pub fn resume(db: &mut Connection, stale: f64) -> Result<()> {
 
 fn claim(db: &mut Connection, stale: f64, continuing: bool) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        get(&tx, crate::migrate::JOURNAL)?.is_empty(),
+        "文件迁移未完成"
+    );
     if let Some(pid) = owner(&tx, stale)? {
         anyhow::bail!("已有队列 worker 在运行 (PID {pid})");
     }

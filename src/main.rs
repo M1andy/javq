@@ -2,6 +2,8 @@ mod config;
 mod data;
 mod db;
 mod history;
+mod migrate;
+mod naming;
 mod platform;
 mod progress;
 mod scan;
@@ -27,6 +29,8 @@ struct Cli {
 enum Action {
     /// 扫描目录，新增任务并更新待处理文件
     Scan,
+    /// 预览视频与队列路径迁移，指定 --apply 才会执行
+    Migrate(migrate::Options),
     /// 处理队列，在交互终端显示可浏览的工作台
     #[command(
         after_long_help = "交互终端中按 1–5 查看全库，? 查看按键，回到总览按 Ctrl+C 中断。\n处理结束后释放 worker 锁，按 q 退出。允许继续时可按 c 确认续跑。\n重定向输入或输出时使用纯文本，处理结束即退出。"
@@ -118,6 +122,7 @@ fn execute() -> Result<u8> {
             progress::tail(id, tail).with_context(|| format!("无法读取 logs/{id}.log"))?
         ),
         Action::Scan => scan::Rules::new(&cfg).scan(&cfg, Some(&mut db::open()?))?,
+        Action::Migrate(args) => migrate::run(&cfg, args)?,
         Action::Run(args) => return worker::run(&mut db::open()?, &cfg, args),
         Action::Stop { now } => db::stop(&mut db::open()?, cfg.queue.heartbeat_stale_sec, now)?,
         Action::List { status, limit } => ui::list(&db::open()?, status, limit)?,

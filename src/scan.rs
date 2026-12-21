@@ -10,14 +10,10 @@ use rusqlite::{params, Connection};
 
 use crate::config::Config;
 use crate::db::now;
+use crate::naming::Version;
 
 const SUFFIXES: [&str; 3] = ["_restored", " - restored", "_restored-extra"];
 const RESUME: &str = ".jasna-resume";
-const VIDEO: &[&str] = &[
-    "mp4", "mkv", "avi", "mov", "wmv", "m4v", "ts", "iso", "strm", "m2ts", "flv", "mpg", "mpeg",
-    "webm", "vob",
-];
-
 pub struct Rules {
     pattern: Regex,
     extensions: HashSet<String>,
@@ -48,13 +44,12 @@ pub fn resume(p: &Path) -> PathBuf {
 impl Rules {
     pub fn new(cfg: &Config) -> Self {
         let suffix = cfg.output.suffix.clone();
-        let alternatives = if suffix == SUFFIXES[0] {
-            SUFFIXES.join("|")
-        } else {
-            regex::escape(&suffix.to_lowercase())
-        };
         Self {
-            pattern: Regex::new(&format!(r"(?:{alternatives})(?:_\d+)?$")).unwrap(),
+            pattern: Regex::new(&format!(
+                r"{}(?:_\d+)?$",
+                regex::escape(&suffix.to_lowercase())
+            ))
+            .unwrap(),
             extensions: cfg
                 .scan
                 .extensions
@@ -64,6 +59,18 @@ impl Rules {
             container: cfg.output.container.clone(),
             suffix,
         }
+    }
+
+    fn pair(&self, dir: &Path, name: &str) -> (String, bool) {
+        let folder = dir.file_name().unwrap_or_default().to_string_lossy();
+        let custom = (self.suffix != SUFFIXES[0])
+            .then(|| self.pattern.find(name))
+            .flatten();
+        let version = Version::parse(&folder, custom.map_or(name, |m| &name[..m.start()]));
+        (
+            version.original.to_lowercase(),
+            version.finished || custom.is_some(),
+        )
     }
 
     /// 启动前再次检查目录，防止扫描后出现的成品被覆盖。
@@ -86,60 +93,39 @@ impl Rules {
             }
         }
         let dir = src.parent().context("源文件没有父目录")?;
-        let folder = dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        let compatible = [
-            folder.clone(),
-            format!("{folder}-c"),
-            format!("{folder}-uc"),
-        ];
+        let folder = dir.file_name().unwrap_or_default().to_string_lossy();
         let name = stem(src);
-        let lower = name.to_lowercase();
-        let mut mixed = folder.chars().count() <= 1 || !compatible.contains(&lower);
+        let key = self.pair(dir, &name.to_lowercase()).0;
         let mut existing = Vec::new();
         let container = self.container[1..].to_lowercase();
         if dir.try_exists()? {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
-                if !entry.metadata()?.is_file() {
+                let path = entry.path();
+                if extension(&path) != container || !entry.metadata()?.is_file() {
                     continue;
                 }
-                let path = entry.path();
-                let base = stem(&path).to_lowercase();
-                let ext = extension(&path);
-                if let Some(m) = self.pattern.find(&base) {
-                    if ext == container && base[..m.start()] == lower {
-                        existing.push(path);
-                    }
-                } else if !compatible.contains(&base)
-                    && (self.extensions.contains(&ext) || VIDEO.contains(&ext.as_str()))
-                {
-                    mixed = true;
+                let (candidate, finished) = self.pair(dir, &stem(&path).to_lowercase());
+                if finished && candidate == key {
+                    existing.push(path);
                 }
             }
         }
         let make = |suffix: &str| src.with_file_name(format!("{name}{suffix}{}", self.container));
-        let output = if let Some(p) = saved {
-            p.to_owned()
+        let output = if let Some(path) = saved {
+            path.to_owned()
         } else if self.suffix != SUFFIXES[0] {
             make(&self.suffix)
         } else {
-            SUFFIXES
-                .iter()
-                .map(|s| make(s))
+            let standard = src.with_file_name(format!(
+                "{}{}",
+                Version::parse(&folder, &name).restored,
+                self.container
+            ));
+            std::iter::once(standard.clone())
+                .chain(SUFFIXES.iter().map(|s| make(s)))
                 .find(|p| resume(p).is_dir())
-                .unwrap_or_else(|| {
-                    make(if mixed {
-                        SUFFIXES[2]
-                    } else if lower == folder {
-                        SUFFIXES[1]
-                    } else {
-                        SUFFIXES[0]
-                    })
-                })
+                .unwrap_or(standard)
         };
         Ok((
             output,
@@ -202,7 +188,7 @@ impl Rules {
                 };
                 if meta.is_dir() {
                     let name = entry.file_name().to_string_lossy().to_lowercase();
-                    if name.ends_with(RESUME) {
+                    if name.ends_with(RESUME) || name.ends_with(".jasna-resume.old") {
                         ignored += 1;
                         resumes.insert(name);
                     } else if meta.file_attributes() & 0x400 == 0 {
@@ -215,15 +201,13 @@ impl Rules {
                         continue;
                     }
                     let base = stem(&p).to_lowercase();
-                    if let Some(m) = self.pattern.find(&base) {
+                    let (key, finished) = self.pair(&dir, &base);
+                    if finished {
                         if ext == container {
-                            outputs
-                                .entry(base[..m.start()].into())
-                                .or_default()
-                                .push(base);
+                            outputs.entry(key).or_default().push(base);
                         }
                     } else if self.extensions.contains(&ext) {
-                        sources.push((p, base, meta));
+                        sources.push((p, key, meta));
                     }
                 }
             }

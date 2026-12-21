@@ -131,7 +131,7 @@ fn test_scan_legacy_jellyfin_resume_and_cli() {
     );
     assert!(f
         .run(&["run", "--dry-run", "--no-scan"])
-        .contains("片名 01 - restored.mp4"));
+        .contains("片名 01 - Restored.mp4"));
     assert_eq!(f.job(1).1, 0);
     f.run(&["skip", "--id", "1"]);
     assert!(f
@@ -161,6 +161,147 @@ fn test_scan_legacy_jellyfin_resume_and_cli() {
     ] {
         assert_eq!(f.command(args).output().unwrap().status.code(), Some(2));
     }
+}
+
+#[test]
+fn versions_pair_only_matching_markers_parts_and_copies() {
+    let f = Fixture::new("shrink");
+    for file in [
+        "Original-C",
+        "Restored-C",
+        "Original-UC",
+        "Original Copy B",
+        "Original - Part 1",
+        "Original - Part 2",
+        "Restored - Part 2",
+    ] {
+        f.file(&format!("ABC-123/ABC-123 - {file}.mp4"));
+    }
+    f.file("OLD-123/OLD-123-C.mp4");
+    f.file("OLD-123/OLD-123 - Restored-C.mp4");
+    f.file("DEF-123/DEF-123 - Original-UC.mp4");
+    f.file("DEF-123/DEF-123-UC_restored-extra.mp4");
+    f.run(&["run"]);
+    for name in ["Restored-UC", "Restored Copy B", "Restored - Part 1"] {
+        assert!(f
+            .0
+            .path()
+            .join(format!("videos/ABC-123/ABC-123 - {name}.mp4"))
+            .is_file());
+    }
+    assert_eq!(
+        f.db()
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert!(f.run(&["scan"]).contains("发现 0 个"));
+}
+
+#[test]
+fn migration_preserves_queue_pair_and_pending_checkpoint() {
+    let f = Fixture::new("shrink");
+    f.run(&["run", "--max", "1"]);
+    let checkpoint = f.file("片名 02/.片名 02-UC_restored.jasna-resume/data");
+    let old = f.file("ABC-001/ABC-001-C.mp4");
+    let side = f.file("ABC-001/ABC-001-C.nfo");
+    let mov = f.file("XYZ-003/XYZ-003.mov");
+    f.run(&["scan"]);
+    f.run(&["skip", "--id", "3"]);
+    let saved = checkpoint
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("片名 02-UC_restored.mp4");
+    f.db()
+        .execute(
+            "UPDATE jobs SET out_path=?1,progress=7.5 WHERE id=2",
+            [saved.to_str().unwrap()],
+        )
+        .unwrap();
+    f.run(&["migrate"]);
+    assert!(old.is_file());
+    f.run(&["migrate", "--apply"]);
+    assert!(side.is_file() && checkpoint.is_file() && !old.exists());
+    assert!(old.with_file_name("ABC-001 - Original-C.mp4").is_file());
+    assert!(mov.with_file_name("XYZ-003 - Original.mov").is_file());
+    assert_eq!(f.job(1).0, "done");
+    assert_eq!(f.job(3).0, "skipped");
+    assert!(f
+        .run(&["run", "--dry-run", "--no-scan"])
+        .contains("片名 02-UC_restored.mp4"));
+    assert!(f.run(&["scan"]).contains("新入队 0"));
+    assert!(f.run(&["migrate"]).contains("0 个视频"));
+    // Simulate jasna removing the checkpoint before a successful final write.
+    fs::remove_file(&checkpoint).unwrap();
+    fs::remove_dir(checkpoint.parent().unwrap()).unwrap();
+    f.run(&["run", "--no-scan"]);
+    assert_eq!(f.job(2).0, "done");
+    assert!(f.job(2).2.ends_with("片名 02 - Restored-UC.mp4"));
+    assert!(f
+        .0
+        .path()
+        .join("videos/片名 02/片名 02 - Original-UC.mp4")
+        .is_file());
+    assert!(f.run(&["scan"]).contains("新入队 0"));
+}
+
+#[test]
+fn migration_refuses_live_queue_conflicts_and_rolls_back_locked_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new("ok");
+    let first = f.file("A-123/A-123-C.mp4");
+    let second = f.file("A-123/A-123-C_restored.mp4");
+    f.run(&["scan"]);
+    let apply = || f.command(&["migrate", "--apply"]).output().unwrap();
+    f.db()
+        .execute("INSERT INTO meta(key,value) VALUES('worker_pid','123')", [])
+        .unwrap();
+    assert!(!apply().status.success());
+    f.db()
+        .execute("DELETE FROM meta WHERE key='worker_pid'", [])
+        .unwrap();
+    let conflict = f.file("A-123/A-123 - Original-C.mp4");
+    assert!(!apply().status.success());
+    assert!(first.is_file() && conflict.is_file());
+    fs::remove_file(conflict).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&second)
+        .unwrap();
+    assert!(!apply().status.success());
+    assert!(first.is_file() && second.is_file());
+    drop(lock);
+    f.run(&["migrate", "--apply"]);
+    assert!(first.with_file_name("A-123 - Original-C.mp4").exists());
+    assert!(second.with_file_name("A-123 - Restored-C.mp4").exists());
+}
+
+#[test]
+fn migration_normalizes_case_and_allows_only_reviewed_relinks() {
+    let f = Fixture::new("ok");
+    f.run(&["scan"]);
+    let old = f.file("片名 01/片名 01 - restored.mp4");
+    let stale = old.with_file_name("片名 01_restored_1.mp4");
+    f.db()
+        .execute(
+            "UPDATE jobs SET status='done',out_path=? WHERE id=1",
+            [stale.to_str().unwrap()],
+        )
+        .unwrap();
+    assert!(!f
+        .command(&["migrate", "--apply"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    f.run(&["migrate", "--apply", "--relink", "1"]);
+    assert!(f.job(1).2.ends_with("片名 01 - Restored.mp4"));
+    assert!(fs::read_dir(old.parent().unwrap())
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "片名 01 - Restored.mp4"));
 }
 
 #[test]
@@ -277,6 +418,12 @@ fn test_worker_exclusive_stop_and_resume() {
             assert!(start.elapsed().as_secs() < 8 && child.try_wait().unwrap().is_none());
             thread::sleep(Duration::from_millis(25));
         }
+        assert!(!f
+            .command(&["migrate", "--apply"])
+            .output()
+            .unwrap()
+            .status
+            .success());
         let second = f.command(&["run", "--no-scan"]).output().unwrap();
         assert_eq!(second.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&second.stderr).contains("已有队列"));
